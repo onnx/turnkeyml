@@ -22,6 +22,7 @@ import turnkeyml.common.build as build
 import turnkeyml.common.exceptions as exceptions
 import turnkeyml.common.test_helpers as common
 from turnkeyml.common.test_helpers import assert_success_of_builds
+from turnkeyml.tools.export import torchscript_exporter_kwargs
 from turnkeyml.state import load_state
 
 
@@ -472,6 +473,7 @@ class Testing(unittest.TestCase):
             opset_version=build.DEFAULT_ONNX_OPSET,
             input_names=["input"],
             output_names=["output"],
+            **torchscript_exporter_kwargs(),
         )
 
         testargs = [
@@ -508,6 +510,7 @@ class Testing(unittest.TestCase):
             opset_version=user_opset,
             input_names=["input"],
             output_names=["output"],
+            **torchscript_exporter_kwargs(),
         )
 
         testargs = [
@@ -761,7 +764,15 @@ class Testing(unittest.TestCase):
         for build_state_file in build_state_files:
             build_state = load_state(state_path=build_state_file)
             stats = fs.Stats(build_state.cache_dir, build_state.build_name)
-            assert stats.stats[fs.Keys.TORCH_ONNX_EXPORT_VALIDITY] == "valid"
+            validity = stats.stats[fs.Keys.TORCH_ONNX_EXPORT_VALIDITY]
+            if validity != "valid":
+                log_file = os.path.join(
+                    build.output_dir(build_state.cache_dir, build_state.build_name),
+                    "log_verify-exporter.txt",
+                )
+                with open(log_file, encoding="utf-8") as f:
+                    log = f.read()
+                raise AssertionError(f"Export validity is {validity}:\n{log}")
 
     def test_021_cli_fp16_convert(self):
         # Test the first model in the corpus
