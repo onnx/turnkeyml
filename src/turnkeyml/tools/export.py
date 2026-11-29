@@ -4,8 +4,10 @@ import warnings
 import sys
 import copy
 import argparse
+import tempfile
+import numpy as np
+import onnxruntime
 import torch
-import torch.onnx.verification
 from turnkeyml.tools import Tool
 import turnkeyml.common.exceptions as exp
 import turnkeyml.common.build as build
@@ -19,6 +21,95 @@ def _warn_to_stdout(message, category, filename, line_number, _, line):
     sys.stdout.write(
         warnings.formatwarning(message, category, filename, line_number, line)
     )
+
+
+def _torchscript_exporter_kwargs() -> dict:
+    """
+    Select the TorchScript-based ONNX exporter.
+
+    PyTorch 2.9 made the torch.export-based exporter the default. The
+    TorchScript exporter is still available through dynamo=False, an argument
+    that PyTorch 2.5 introduced; older releases always use TorchScript.
+    """
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        return {"dynamo": False}
+    return {}
+
+
+def _flatten_tensors(values) -> list:
+    """Return the tensors in nested model inputs or outputs, in order."""
+    if isinstance(values, torch.Tensor):
+        return [values]
+    if isinstance(values, dict):
+        values = list(values.values())
+    if isinstance(values, (list, tuple)):
+        return [tensor for value in values for tensor in _flatten_tensors(value)]
+    return []
+
+
+def _export_matches_pytorch(
+    model, input_args: tuple, opset: int, rtol: float, atol: float
+) -> bool:
+    """
+    Export the model with the TorchScript exporter, run the ONNX file with
+    ONNX Runtime, and compare its outputs with the PyTorch model's outputs.
+    """
+    input_tensors = _flatten_tensors(input_args)
+    input_names = [f"input_{index}" for index in range(len(input_tensors))]
+
+    # The exporter traces the model in eval mode, so compare against eval mode
+    was_training = model.training
+    model.eval()
+    try:
+        with torch.no_grad():
+            expected = _flatten_tensors(model(*input_args))
+    finally:
+        model.train(was_training)
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        onnx_file = os.path.join(temp_dir, "verify.onnx")
+        torch.onnx.export(
+            model,
+            input_args,
+            onnx_file,
+            input_names=input_names,
+            do_constant_folding=True,
+            opset_version=opset,
+            verbose=False,
+            **_torchscript_exporter_kwargs(),
+        )
+
+        session = onnxruntime.InferenceSession(
+            onnx_file, providers=["CPUExecutionProvider"]
+        )
+        # The exporter drops inputs that the graph does not use
+        feeds = dict(zip(input_names, input_tensors))
+        actual = session.run(
+            None,
+            {
+                graph_input.name: feeds[graph_input.name].detach().cpu().numpy()
+                for graph_input in session.get_inputs()
+            },
+        )
+
+    if len(actual) != len(expected):
+        raise ValueError(
+            f"The ONNX model has {len(actual)} outputs, "
+            f"but the PyTorch model has {len(expected)}"
+        )
+
+    for actual_output, expected_output in zip(actual, expected):
+        try:
+            np.testing.assert_allclose(
+                actual_output,
+                expected_output.detach().cpu().numpy(),
+                rtol=rtol,
+                atol=atol,
+            )
+        except AssertionError:
+            return False
+
+    return True
 
 
 def base_onnx_file(state: State):
@@ -138,6 +229,7 @@ class ExportPytorchModel(Tool):
             do_constant_folding=True,
             opset_version=opset,
             verbose=False,
+            **_torchscript_exporter_kwargs(),
         )
 
         # Save output names to ensure we are preserving the order of the outputs
@@ -180,7 +272,7 @@ class VerifyOnnxExporter(Tool):
     Tool that runs a parity test on an input PyTorch model and an ONNX
     file derived from that model.
 
-    Note that the derived ONNX file is discarded by the verification API,
+    Note that the derived ONNX file is discarded after verification,
     so we can't use it in downstream Tools. To use this tool in the same sequence
     as other build tools, we recommend:
         discover -> verify-exporter -> export-pytorch -> other tools
@@ -214,25 +306,15 @@ class VerifyOnnxExporter(Tool):
         try:
             # Tolerance levels for the torch export are recommended by Pytorch here:
             # https://pytorch.org/docs/stable/testing.html#module-torch.testing
-            fp32_tolerance = torch.onnx.verification.VerificationOptions(
-                rtol=1.3e-6, atol=1e-5
-            )
-
-            # The `torch.onnx.verification.find_mismatch()` takes input arguments to the
-            # model as `input_args (Tuple[Any, ...])`
-            export_verification = torch.onnx.verification.find_mismatch(
+            # The model receives the inputs as positional arguments, as with
+            # torch.onnx.verification.find_mismatch(), which PyTorch 2.9 removed.
+            if _export_matches_pytorch(
                 state.results,
                 tuple(state.inputs.values()),
-                opset_version=state.onnx_opset,
-                options=fp32_tolerance,
-            )
-
-            # `export_verification.has_mismatch()` returns True if a mismatch is found and
-            # False otherwise. If no mismatch is found,# `is_export_valid` is set to "Valid",
-            # indicating successful verification.
-            # If a mismatch is found, `is_export_valid` is set to "Invalid", indicating
-            # the verification failed.
-            if not export_verification.has_mismatch():
+                opset=state.onnx_opset,
+                rtol=1.3e-6,
+                atol=1e-5,
+            ):
                 is_export_valid = "valid"
             else:
                 is_export_valid = "invalid"

@@ -12,9 +12,7 @@ requires-python = ">=3.11, <3.12"
 dependencies = [
     "invoke>=2.0.0",
     "onnx>=1.11.0",
-    # PyTorch 2.9 switches the default ONNX exporter to Dynamo; the current
-    # input handling and supported opsets target the TorchScript exporter.
-    "torch>=1.12.1,<2.9",
+    "torch>=1.12.1",
     "pyyaml>=5.4",
     "typeguard>=2.3.13",
     "packaging>=20.9",

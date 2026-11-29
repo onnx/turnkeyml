@@ -22,6 +22,7 @@ import turnkeyml.common.build as build
 import turnkeyml.common.exceptions as exceptions
 import turnkeyml.common.test_helpers as common
 from turnkeyml.common.test_helpers import assert_success_of_builds
+from turnkeyml.state import load_state
 
 
 def bash(cmd: str) -> List[str]:
@@ -747,6 +748,20 @@ class Testing(unittest.TestCase):
             turnkeycli()
 
         assert_success_of_builds([test_script], cache_dir)
+
+        # The tool records "unverified" instead of failing when verification
+        # cannot run, so check that it actually compared the outputs
+        test_script_name = common.strip_dot_py(test_script)
+        build_state_files = [
+            build_state_file
+            for build_state_file in fs.get_all(cache_dir)
+            if test_script_name in build_state_file
+        ]
+        assert build_state_files
+        for build_state_file in build_state_files:
+            build_state = load_state(state_path=build_state_file)
+            stats = fs.Stats(build_state.cache_dir, build_state.build_name)
+            assert stats.stats[fs.Keys.TORCH_ONNX_EXPORT_VALIDITY] == "valid"
 
     def test_021_cli_fp16_convert(self):
         # Test the first model in the corpus
