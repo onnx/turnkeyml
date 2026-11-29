@@ -4,13 +4,15 @@ The following describes how to install TurnkeyML.
 
 ## Operating System Requirements
 
-This project is tested using `ubuntu-latest` and `windows-latest`. `ubuntu-latest` currently defaults to Ubuntu 20.04. However, it is also expected to work on other recent versions of Ubuntu (e.g. 18.04, 22.04), and other flavors of Linux (e.g. CentOS).
+TurnkeyML requires Python 3.11. It is tested on the GitHub Actions
+`ubuntu-latest` and `windows-latest` runners and is expected to work on other
+recent Linux distributions.
 
 ## Installing TurnkeyML
 
 ### Step 1: Miniconda environment setup
 
-We highly recommend the use of [miniconda](https://docs.conda.io/en/latest/miniconda.html) environments when:
+We recommend installing TurnkeyML in a [Miniconda](https://docs.conda.io/en/latest/miniconda.html) environment. Any other Python 3.11 virtual environment, such as one created with `python -m venv`, works as well.
 
 If you are installing TurnkeyML on **Linux**, simply run the command below:
 ```
@@ -27,18 +29,19 @@ conda create -n tkml python=3.11
 conda activate tkml
 ```
 
-### Step 2: Installing TurnkeyML from source
+### Step 2: Installing TurnkeyML
 
-First, make sure you have a copy of the repository locally:
+Install the latest release from PyPI:
+
+```
+python -m pip install turnkeyml
+```
+
+To work on TurnkeyML itself, install it from a source checkout in editable mode instead:
 
 ```
 git clone https://github.com/onnx/turnkeyml.git
-```
-
-Then, simply pip install the TurnkeyML package:
-
-```
-pip install -e turnkeyml
+python -m pip install -e turnkeyml
 ```
 
 You are now done installing TurnkeyML! 
@@ -47,15 +50,15 @@ If you are planning to use the `turnkey` tools with the TurnkeyML models or Slur
 
 ## TurnkeyML Models Requirements
 
-The TurnkeyML models are located at `install_path/models`, which we refer to as `models/` in most of the guides.
+The TurnkeyML models are installed with the `turnkeyml` package. The guides refer to their location as `models/`. In a source checkout, this is the `models` directory of the repository.
 
-> _Note_: The `turnkey models-location` command and `turnkey.common.filesystem.MODELS_DIR` are useful ways to locate the `models` directory. If you perform PyPI installation, we recommend that you take an additional step like this:
+The `turnkey models-location` command prints the location of the `models` directory, and `turnkeyml.common.filesystem.MODELS_DIR` holds it in Python. After a PyPI installation, we recommend that you store it in a variable:
 
 ```
-(tkml) jfowers:~$ turnkey models-location
+(tkml) $ turnkey models-location
 
-Info: The TurnkeyML models directory is: ~/turnkeyml/models
-(tkml) jfowers:~$ export models=~/turnkeyml/models
+Info: The models directory is: <python-environment>/site-packages/turnkeyml_models
+(tkml) $ export models=$(turnkey models-location --quiet)
 ```
 
 The `turnkeyml` package only requires the packages to run the tools. If you want to run the models as well, you will also have to install the models' requirements. 
@@ -63,7 +66,7 @@ The `turnkeyml` package only requires the packages to run the tools. If you want
 In your `miniconda` environment:
 
 ```
-pip install -r models/requirements.txt
+pip install -r $models/requirements.txt
 ```
 
 ## (Optional) Installing Slurm support
