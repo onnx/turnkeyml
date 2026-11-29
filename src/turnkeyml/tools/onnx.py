@@ -5,8 +5,8 @@ import sys
 import argparse
 import numpy as np
 import onnxruntime
-import onnxmltools
 import onnx
+from onnxconverter_common import float16
 from turnkeyml.tools import Tool, FirstTool
 import turnkeyml.common.exceptions as exp
 import turnkeyml.common.build as build
@@ -258,7 +258,7 @@ class ConvertOnnxToFp16(Tool):
     @staticmethod
     def parser(add_help: bool = True) -> argparse.ArgumentParser:
         parser = __class__.helpful_parser(
-            short_description="Use OnnxMLTools to convert an ONNX model to fp16",
+            short_description="Use onnxconverter-common to convert an ONNX model to fp16",
             add_help=add_help,
         )
 
@@ -270,10 +270,10 @@ class ConvertOnnxToFp16(Tool):
         # Convert the model to FP16
         # Some ops will not be converted to fp16 because they are in a block list
         # The latest list can be found here. It is not necessarily the list that
-        # our version of onnxmltools sees
+        # the installed version of onnxconverter-common uses
         # https://github.com/microsoft/onnxconverter-common/blob/master/onnxconverter_common/float16.py#L82
 
-        # Send onnxmltools warnings to stdout (and therefore the log file)
+        # Send onnxconverter-common warnings to stdout (and therefore the log file)
         # so that they don't fill up the command line
         default_warnings = warnings.showwarning
         warnings.showwarning = _warn_to_stdout
@@ -281,7 +281,7 @@ class ConvertOnnxToFp16(Tool):
         # Legalize ops are ops that have been or are currently in the block list
         # that we explicitly want removed
         legalize_ops = ["InstanceNormalization", "Resize", "Max"]
-        op_block_list = onnxmltools.utils.float16_converter.DEFAULT_OP_BLOCK_LIST.copy()
+        op_block_list = float16.DEFAULT_OP_BLOCK_LIST.copy()
         for op in legalize_ops:
             # Check to see that they are not in the block list before we remove them
             # Necessary because the block list may be updated, and not in the state we expect
@@ -292,7 +292,7 @@ class ConvertOnnxToFp16(Tool):
         onnx.shape_inference.infer_shapes_path(input_onnx)
 
         fp32_model = onnx.load_model(input_onnx)
-        fp16_model = onnxmltools.utils.float16_converter.convert_float_to_float16(
+        fp16_model = float16.convert_float_to_float16(
             fp32_model, op_block_list=op_block_list, disable_shape_infer=True
         )
 
@@ -321,7 +321,7 @@ class ConvertOnnxToFp16(Tool):
         # Save FP16 model (use external data format if needed)
         output_path = converted_onnx_file(state)
         try:
-            onnxmltools.utils.save_model(fp16_model, output_path)
+            onnx.save_model(fp16_model, output_path)
         except ValueError:
             onnx.save_model(fp16_model, output_path, save_as_external_data=True)
 
@@ -341,7 +341,7 @@ class ConvertOnnxToFp16(Tool):
             )
         else:
             msg = f"""
-            Attempted to use onnxmltools, a third party library, to convert your
+            Attempted to use onnxconverter-common, a third party library, to convert your
             model to the float16 datatype, however this operation was not successful.
             More information may be available in the log file at **{self.logfile_path}**
             """

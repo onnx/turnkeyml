@@ -6,6 +6,7 @@ The following script is used to get the latency and outputs of a given run on th
 # pylint: disable = import-error
 import os
 import subprocess
+import sys
 import json
 from statistics import mean
 import platform
@@ -15,7 +16,30 @@ import turnkeyml_plugin_devices.common.run.plugin_helpers as plugin_helpers
 # Use the same ORT version of the base environment in the new conda env
 ORT_VERSION = onnxruntime.__version__
 
+# Use the base environment's Python so that ORT_VERSION is installable,
+# since recent onnxruntime releases drop older Python versions
+PYTHON_VERSION = f"{sys.version_info.major}.{sys.version_info.minor}"
+
 BATCHSIZE = 1
+
+
+def _env_python_version(conda_path: str, conda_env_name: str) -> str:
+    """Return the MAJOR.MINOR Python version of a Conda environment."""
+    result = subprocess.run(
+        [
+            conda_path,
+            "run",
+            "--name",
+            conda_env_name,
+            "python",
+            "-c",
+            "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')",
+        ],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    return result.stdout.decode().strip()
 
 
 def create_conda_env(conda_env_name: str):
@@ -35,6 +59,13 @@ def create_conda_env(conda_env_name: str):
         os.path.dirname(os.path.dirname(conda_path)), "envs", conda_env_name
     )
 
+    # Recreate an environment left by an older release with another Python
+    env_exists = os.path.exists(env_path)
+    if env_exists and _env_python_version(conda_path, conda_env_name) != PYTHON_VERSION:
+        plugin_helpers.run_subprocess(
+            [conda_path, "remove", "--name", conda_env_name, "--all", "-y"]
+        )
+
     # Only create the environment if it does not already exist
     if not os.path.exists(env_path):
         plugin_helpers.run_subprocess(
@@ -43,7 +74,7 @@ def create_conda_env(conda_env_name: str):
                 "create",
                 "--name",
                 conda_env_name,
-                "python=3.10",
+                f"python={PYTHON_VERSION}",
                 "-y",
             ]
         )

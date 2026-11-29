@@ -43,7 +43,7 @@ turnkey -i bert.py discover export-pytorch --opset 18 optimize-ort convert-fp16
 
 ## Demo
 
-Here's `turnkey` in action: BERT-Base is exported from PyTorch to ONNX using `torch.onnx.export`, optimized for inference with `onnxruntime`, and converted to fp16 with `onnxmltools`:
+Here's `turnkey` in action: BERT-Base is exported from PyTorch to ONNX using `torch.onnx.export`, optimized for inference with `onnxruntime`, and converted to fp16 with `onnxconverter-common`:
 
 ![Basic Demo Video](../img/basic_demo.gif)
 
@@ -53,7 +53,7 @@ Breaking down the command `turnkey -i bert.py discover export-pytorch optimize-o
 1. `discover` is a tool that finds the PyTorch model in a script and passes it to the next tool, which is...
 1. `export-pytorch`, which takes a PyTorch model and converts it to an ONNX model, then passes it to...
 1. `optimize-ort`, which uses `onnxruntime` to optimize the model's compute graph, then passes it to...
-1. `convert-fp16`, which uses `onnxmltools` to convert the ONNX file into fp16.
+1. `convert-fp16`, which uses `onnxconverter-common` to convert the ONNX file into fp16.
 1. Finally, the result is printed, and we can see that the requested `.onnx` files have been produced.
 
 All without writing a single line of code or learning how to use any of the underlying ONNX ecosystem tools 🚀
