@@ -4,12 +4,62 @@ Miscellaneous unit tests
 
 import unittest
 import os
+import sys
+from types import SimpleNamespace
+from unittest.mock import patch
 import turnkeyml.common.build as build
 import turnkeyml_plugin_devices.common.run.performance as performance
 import turnkeyml_plugin_devices.common.run.plugin_helpers as plugin_helpers
+from turnkeyml_plugin_devices.onnxrt.execute import get_cpu_specs
 
 
 class Testing(unittest.TestCase):
+    def test_windows_cpu_specs(self):
+        processor = SimpleNamespace(
+            Architecture=0,
+            Manufacturer="Vendor",
+            MaxClockSpeed=3200,
+            Name=" CPU ",
+            NumberOfCores=8,
+        )
+        wmi = SimpleNamespace(
+            WMI=lambda: SimpleNamespace(Win32_Processor=lambda: [processor])
+        )
+        with patch("platform.system", return_value="Windows"):
+            with patch.dict(sys.modules, {"wmi": wmi}):
+                self.assertEqual(
+                    get_cpu_specs(),
+                    {
+                        "CPU Architecture": "0",
+                        "CPU Vendor": "Vendor",
+                        "CPU Max Frequency (MHz)": "3200",
+                        "CPU Name": "CPU",
+                        "CPU Core Count": "8",
+                    },
+                )
+
+    def test_windows_cpu_specs_missing_processor(self):
+        wmi = SimpleNamespace(WMI=lambda: SimpleNamespace(Win32_Processor=lambda: []))
+        with patch("platform.system", return_value="Windows"):
+            with patch.dict(sys.modules, {"wmi": wmi}):
+                with self.assertRaisesRegex(OSError, "Could not get CPU info"):
+                    get_cpu_specs()
+
+    def test_linux_cpu_specs(self):
+        output = b"Architecture: x86_64\nCPU(s): 4\nModel name: Example CPU\n"
+        with patch("platform.system", return_value="Linux"):
+            with patch(
+                "subprocess.Popen",
+                return_value=SimpleNamespace(communicate=lambda: (output, None)),
+            ):
+                self.assertEqual(
+                    get_cpu_specs(),
+                    {
+                        "CPU Architecture": "x86_64",
+                        "CPU Core Count": "4",
+                        "CPU Name": "Example CPU",
+                    },
+                )
 
     def test_000_device_class(self):
         family = "family"

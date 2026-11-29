@@ -115,7 +115,28 @@ def execute_benchmark(
 
 
 def get_cpu_specs() -> dict:
-    # Define a common field mapping for both Windows and Linux
+    if platform.system() == "Windows":
+        import wmi
+
+        processors = wmi.WMI().Win32_Processor()
+        if not processors:
+            raise EnvironmentError("Could not get CPU info using WMI.")
+
+        processor = processors[-1]
+        fields = {
+            "Architecture": "CPU Architecture",
+            "Manufacturer": "CPU Vendor",
+            "MaxClockSpeed": "CPU Max Frequency (MHz)",
+            "Name": "CPU Name",
+            "NumberOfCores": "CPU Core Count",
+        }
+        cpu_spec = {}
+        for field, name in fields.items():
+            value = getattr(processor, field)
+            cpu_spec[name] = str(value).strip() if value is not None else ""
+        return cpu_spec
+
+    # Map lscpu field names to the existing CPU metadata keys.
     field_mapping = {
         "Architecture": "CPU Architecture",
         "Manufacturer": "CPU Vendor",
@@ -128,21 +149,8 @@ def get_cpu_specs() -> dict:
         "Vendor ID": "CPU Vendor",
     }
 
-    # Check the operating system and define the command accordingly
-    if platform.system() == "Windows":
-        cpu_info_command = (
-            "wmic CPU get Architecture,Manufacturer,MaxClockSpeed,"
-            "Name,NumberOfCores /format:list"
-        )
-
-        cpu_info = subprocess.Popen(
-            cpu_info_command, stdout=subprocess.PIPE, shell=True
-        )
-        separator = "="
-    else:
-        cpu_info_command = "lscpu"
-        cpu_info = subprocess.Popen(cpu_info_command.split(), stdout=subprocess.PIPE)
-        separator = ":"
+    cpu_info_command = "lscpu"
+    cpu_info = subprocess.Popen(cpu_info_command.split(), stdout=subprocess.PIPE)
 
     cpu_info_output, _ = cpu_info.communicate()
     if not cpu_info_output:
@@ -151,16 +159,12 @@ def get_cpu_specs() -> dict:
             "Please make sure this tool is correctly installed on your system before continuing."
         )
 
-    decoded_info = (
-        cpu_info_output.decode()
-        .strip()
-        .split("\r\n" if platform.system() == "Windows" else "\n")
-    )
+    decoded_info = cpu_info_output.decode().strip().split("\n")
 
     # Initialize an empty dictionary to hold the CPU specifications
     cpu_spec = {}
     for line in decoded_info:
-        key, value = line.split(separator, 1)
+        key, value = line.split(":", 1)
         # Get the corresponding key from the field mapping
         key = field_mapping.get(key.strip())
         if key:
