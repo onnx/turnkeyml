@@ -5,6 +5,7 @@ import sys
 import copy
 import argparse
 import tempfile
+import traceback
 import numpy as np
 import onnxruntime
 import torch
@@ -23,7 +24,7 @@ def _warn_to_stdout(message, category, filename, line_number, _, line):
     )
 
 
-def _torchscript_exporter_kwargs() -> dict:
+def torchscript_exporter_kwargs() -> dict:
     """
     Select the TorchScript-based ONNX exporter.
 
@@ -76,7 +77,7 @@ def _export_matches_pytorch(
             do_constant_folding=True,
             opset_version=opset,
             verbose=False,
-            **_torchscript_exporter_kwargs(),
+            **torchscript_exporter_kwargs(),
         )
 
         session = onnxruntime.InferenceSession(
@@ -106,7 +107,8 @@ def _export_matches_pytorch(
                 rtol=rtol,
                 atol=atol,
             )
-        except AssertionError:
+        except AssertionError as error:
+            print(f"ONNX Runtime and PyTorch outputs differ:{error}")
             return False
 
     return True
@@ -229,7 +231,7 @@ class ExportPytorchModel(Tool):
             do_constant_folding=True,
             opset_version=opset,
             verbose=False,
-            **_torchscript_exporter_kwargs(),
+            **torchscript_exporter_kwargs(),
         )
 
         # Save output names to ensure we are preserving the order of the outputs
@@ -308,10 +310,11 @@ class VerifyOnnxExporter(Tool):
             # https://pytorch.org/docs/stable/testing.html#module-torch.testing
             # The model receives the inputs as positional arguments, as with
             # torch.onnx.verification.find_mismatch(), which PyTorch 2.9 removed.
+            # This tool runs before export-pytorch, which sets state.onnx_opset.
             if _export_matches_pytorch(
                 state.results,
                 tuple(state.inputs.values()),
-                opset=state.onnx_opset,
+                opset=getattr(state, "onnx_opset", build.DEFAULT_ONNX_OPSET),
                 rtol=1.3e-6,
                 atol=1e-5,
             ):
@@ -324,6 +327,8 @@ class VerifyOnnxExporter(Tool):
         # "Unverified", indicating that the verification process could not be completed,
         # and therefore the model's export status is unverified.
         except Exception:  # pylint: disable=broad-except
+            # Record the reason in the tool's log file
+            traceback.print_exc(file=sys.stdout)
             is_export_valid = "unverified"
 
         state.save_stat(

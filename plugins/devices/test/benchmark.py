@@ -21,6 +21,7 @@ import turnkeyml.common.build as build
 import turnkeyml.common.exceptions as exceptions
 import turnkeyml.common.test_helpers as common
 from turnkeyml.common.test_helpers import assert_success_of_builds
+from turnkeyml.tools.export import torchscript_exporter_kwargs
 
 
 def bash(cmd: str) -> List[str]:
@@ -232,6 +233,7 @@ class Testing(unittest.TestCase):
             opset_version=build.DEFAULT_ONNX_OPSET,
             input_names=["input"],
             output_names=["output"],
+            **torchscript_exporter_kwargs(),
         )
 
         testargs = [
@@ -267,6 +269,7 @@ class Testing(unittest.TestCase):
             opset_version=user_opset,
             input_names=["input"],
             output_names=["output"],
+            **torchscript_exporter_kwargs(),
         )
 
         testargs = [
