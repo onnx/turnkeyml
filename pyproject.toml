@@ -11,10 +11,7 @@ authors = [{ email = "turnkeyml@amd.com" }]
 requires-python = ">=3.11, <3.12"
 dependencies = [
     "invoke>=2.0.0",
-    "onnx>=1.11.0,<1.18.0",
-    "onnxmltools==1.10.0",
-    # onnxmltools 1.10 imports pkg_resources, removed in setuptools 82.
-    "setuptools<82",
+    "onnx>=1.11.0",
     # PyTorch 2.9 switches the default ONNX exporter to Dynamo; the current
     # input handling and supported opsets target the TorchScript exporter.
     "torch>=1.12.1,<2.9",
@@ -37,8 +34,8 @@ dependencies = [
     # huggingface-hub==0.31.0 introduces a new transfer protocol that was causing us issues
     "huggingface-hub==0.30.2",
     # Conditional dependencies for ONNXRuntime backends
-    "onnxruntime >=1.10.1,<1.22.0;platform_system=='Linux'",
-    "onnxruntime-directml >=1.19.0,<1.22.0;platform_system=='Windows'",
+    "onnxruntime >=1.10.1;platform_system=='Linux'",
+    "onnxruntime-directml >=1.19.0;platform_system=='Windows'",
 ]
 
 [project.scripts]
