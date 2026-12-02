@@ -30,7 +30,7 @@ from turnkeyml.tools.discovery.discover import _bind_model_inputs
 
 
 class _IntegerScalarModel(torch.nn.Module):
-    def forward(self, x: torch.Tensor, offset: int) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, offset: int = 2) -> torch.Tensor:
         return x + offset
 
 
@@ -110,15 +110,25 @@ class Testing(unittest.TestCase):
 
 class ExportVerificationTesting(unittest.TestCase):
     def test_scriptmodule_bypasses_eager_export_wrapper(self):
-        class IdentityModel(torch.nn.Module):
-            def forward(self, x):
-                return x
+        class DifferenceModel(torch.nn.Module):
+            def forward(self, x, y):
+                return x - y
 
-        model = torch.jit.trace(IdentityModel(), (torch.tensor([1.0]),))
-        model_inputs = _prepare_model_inputs(model, {"x": torch.tensor([2.0])})
+        model = torch.jit.trace(
+            DifferenceModel(),
+            (torch.tensor([1.0]), torch.tensor([2.0])),
+        )
+        model_inputs = _prepare_model_inputs(
+            model,
+            {"y": torch.tensor([10.0]), "x": torch.tensor([3.0])},
+        )
 
         exporter_model, _ = _exporter_call(model, model_inputs)
         self.assertIs(exporter_model, model)
+        self.assertEqual(model_inputs.arg_names, ("x", "y"))
+        torch.testing.assert_close(model_inputs.args[0], torch.tensor([3.0]))
+        torch.testing.assert_close(model_inputs.args[1], torch.tensor([10.0]))
+        torch.testing.assert_close(model(*model_inputs.args), torch.tensor([-7.0]))
         self.assertTrue(
             _export_matches_pytorch(
                 model,
@@ -133,9 +143,11 @@ class ExportVerificationTesting(unittest.TestCase):
         model = torch.jit.script(_IntegerScalarModel())
         model_inputs = _prepare_model_inputs(
             model,
-            {"x": torch.tensor([1.0, 2.0]), "offset": 2},
+            {"x": torch.tensor([1.0, 2.0])},
         )
 
+        self.assertEqual(model_inputs.arg_names, ("x", "offset"))
+        self.assertEqual(model_inputs.args[1], 2)
         self.assertEqual(_to_numpy(2).dtype, np.dtype(np.int64))
         self.assertEqual(_to_numpy(True).dtype, np.dtype(np.bool_))
         self.assertTrue(

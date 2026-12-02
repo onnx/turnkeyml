@@ -112,10 +112,43 @@ def _exporter_call(model, model_inputs: _ModelInputs):
 def _prepare_model_inputs(model, inputs: dict) -> _ModelInputs:
     """Bind named discovered inputs to a model call in signature order."""
     if isinstance(model, torch.jit.ScriptModule):
+        schema_arguments = [
+            argument
+            for argument in model.forward.schema.arguments
+            if argument.name != "self"
+        ]
+        schema_names = [argument.name for argument in schema_arguments]
+        unknown_inputs = [name for name in inputs if name not in schema_names]
+        if unknown_inputs:
+            raise ValueError(
+                f"Input names {unknown_inputs} not found in the scripted model's "
+                f"forward schema. Available input names are: {schema_names}"
+            )
+
+        args = []
+        arg_names = []
+        kwargs = {}
+        for argument in schema_arguments:
+            if argument.name in inputs:
+                value = inputs[argument.name]
+            elif argument.has_default_value():
+                value = argument.default_value
+            else:
+                raise ValueError(
+                    f"Required input {argument.name} is missing from the scripted "
+                    "model inputs"
+                )
+
+            if argument.kwarg_only:
+                kwargs[argument.name] = value
+            else:
+                args.append(value)
+                arg_names.append(argument.name)
+
         return _ModelInputs(
-            args=tuple(inputs.values()),
-            kwargs={},
-            arg_names=tuple(inputs.keys()),
+            args=tuple(args),
+            kwargs=kwargs,
+            arg_names=tuple(arg_names),
         )
 
     parameters = inspect.signature(model.forward).parameters
