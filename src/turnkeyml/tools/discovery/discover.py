@@ -3,7 +3,6 @@ import copy
 import os
 import inspect
 from typing import Optional, List
-import torch
 from turnkeyml.tools import FirstTool
 import turnkeyml.common.build as build
 import turnkeyml.common.exceptions as exp
@@ -17,6 +16,27 @@ from turnkeyml.state import State
 
 
 default_max_depth = 0
+
+
+def _bind_model_inputs(model, args: tuple, kwargs: dict) -> dict:
+    """Copy an invocation into the signature-bound representation used by tools."""
+    signature = inspect.signature(model.forward)
+    bound_arguments = signature.bind(*args, **kwargs).arguments
+    inputs = {}
+
+    for name, value in bound_arguments.items():
+        parameter = signature.parameters[name]
+        if parameter.kind == inspect.Parameter.VAR_KEYWORD:
+            # Keep the existing top-level representation for **kwargs consumers.
+            inputs.update(value)
+        else:
+            # BoundArguments always represents *args as a tuple. Keeping that
+            # tuple makes a single list argument distinguishable from many args.
+            inputs[name] = value
+
+    # Copy the complete structure at once so repeated tensors and views retain
+    # their alias relationships inside the copied invocation.
+    return copy.deepcopy(inputs)
 
 
 class Discover(FirstTool):
@@ -221,24 +241,11 @@ class Discover(FirstTool):
             type(model_selected.model).__name__,
         )
 
-        # Organize the inputs to python model instances
+        # Organize the inputs to python model instances. Signature binding
+        # preserves variadic argument boundaries that parameter-name indexing
+        # cannot represent.
         args, kwargs = state.invocation_info.inputs
-        inputs = {}
-        for k in kwargs.keys():
-            if torch.is_tensor(kwargs[k]):
-                inputs[k] = torch.tensor(kwargs[k].detach().numpy())
-            else:
-                inputs[k] = copy.deepcopy(kwargs[k])
-
-        # Convert all positional arguments into keyword arguments
-        if args != ():
-            forward_function = model_info.model.forward
-            all_args = list(inspect.signature(forward_function).parameters.keys())
-            for i in range(len(args)):
-                if torch.is_tensor(args[i]):
-                    inputs[all_args[i]] = torch.tensor(args[i].detach().numpy())
-                else:
-                    inputs[all_args[i]] = args[i]
+        inputs = _bind_model_inputs(model_selected.model, args, kwargs)
 
         # Pass the model and inputs to the next tool
         state.results = model_selected.model

@@ -51,19 +51,6 @@ def _flatten_tensors(values) -> list:
     return []
 
 
-def _clone_value(value):
-    """Clone model inputs so one runtime cannot mutate another runtime's data."""
-    if isinstance(value, torch.Tensor):
-        return value.detach().clone()
-    if isinstance(value, dict):
-        return {key: _clone_value(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_clone_value(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_clone_value(item) for item in value)
-    return copy.deepcopy(value)
-
-
 @dataclass(frozen=True)
 class _ModelInputs:
     args: tuple
@@ -71,15 +58,21 @@ class _ModelInputs:
     arg_names: tuple
 
     def clone(self):
+        # One deepcopy call shares a memo across args and kwargs, preserving
+        # repeated tensor identities and storage aliases within this clone.
+        args, kwargs = copy.deepcopy((self.args, self.kwargs))
         return __class__(
-            args=_clone_value(self.args),
-            kwargs=_clone_value(self.kwargs),
+            args=args,
+            kwargs=kwargs,
             arg_names=self.arg_names,
         )
 
     def export_args(self) -> tuple:
         """Encode keyword arguments as required by the TorchScript exporter."""
-        if self.kwargs:
+        # The legacy exporter interprets a final dict as keyword arguments.
+        # Append an explicit kwargs dict when the model's final positional
+        # argument is itself a dict so it remains positional.
+        if self.kwargs or (self.args and isinstance(self.args[-1], dict)):
             return (*self.args, self.kwargs)
         return self.args
 
@@ -115,11 +108,20 @@ def _prepare_model_inputs(model, inputs: dict) -> _ModelInputs:
 
     for parameter in parameters.values():
         if parameter.kind == inspect.Parameter.VAR_KEYWORD:
+            if parameter.name in inputs:
+                values = inputs[parameter.name]
+                if not isinstance(values, dict):
+                    raise ValueError(
+                        f"Variadic keyword input {parameter.name} must be a dict"
+                    )
+                kwargs.update(values)
             continue
         if parameter.kind == inspect.Parameter.VAR_POSITIONAL:
             if parameter.name in inputs:
                 values = inputs[parameter.name]
-                if not isinstance(values, (list, tuple)):
+                # Discovery uses a tuple for the *args boundary. A list can be
+                # one argument to *args and must not be expanded implicitly.
+                if not isinstance(values, tuple):
                     values = (values,)
                 for index, value in enumerate(values):
                     args.append(value)
@@ -178,11 +180,26 @@ def _flatten_onnx_inputs(model_inputs: _ModelInputs) -> list:
             ]
         return []
 
-    return [
+    flattened = [
         item
         for name, value in model_inputs.named_values()
         for item in flatten(name, value)
     ]
+
+    # Nested paths can collide with real parameter names (for example, x[0]
+    # and x_0). The names must be unique because they are also runtime-feed keys.
+    unique = []
+    used_names = set()
+    for suggested_name, value in flattened:
+        name = suggested_name
+        suffix = 1
+        while name in used_names:
+            name = f"{suggested_name}_{suffix}"
+            suffix += 1
+        used_names.add(name)
+        unique.append((name, value))
+
+    return unique
 
 
 def _to_numpy(value):

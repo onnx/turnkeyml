@@ -15,10 +15,13 @@ from turnkeyml.cli.parser_helpers import decode_args, encode_args
 from turnkeyml.tools.export import (
     ExportPytorchModel,
     VerifyOnnxExporter,
+    _ModelInputs,
     _export_matches_pytorch,
+    _flatten_onnx_inputs,
     _outputs_match,
     _prepare_model_inputs,
 )
+from turnkeyml.tools.discovery.discover import _bind_model_inputs
 
 
 class Testing(unittest.TestCase):
@@ -96,6 +99,105 @@ class Testing(unittest.TestCase):
 
 
 class ExportVerificationTesting(unittest.TestCase):
+    def test_cloned_inputs_preserve_aliases_inside_each_isolated_copy(self):
+        tensor = torch.arange(4.0)
+        view = tensor[1:]
+        model_inputs = _ModelInputs(
+            args=([tensor, tensor, view],),
+            kwargs={"same_tensor": tensor},
+            arg_names=("values",),
+        )
+
+        cloned = model_inputs.clone()
+
+        self.assertIs(cloned.args[0][0], cloned.args[0][1])
+        self.assertIs(cloned.args[0][0], cloned.kwargs["same_tensor"])
+        self.assertEqual(
+            cloned.args[0][0].untyped_storage().data_ptr(),
+            cloned.args[0][2].untyped_storage().data_ptr(),
+        )
+        self.assertNotEqual(
+            tensor.untyped_storage().data_ptr(),
+            cloned.args[0][0].untyped_storage().data_ptr(),
+        )
+
+    def test_final_positional_dict_is_not_treated_as_exporter_kwargs(self):
+        class DictBatchModel(torch.nn.Module):
+            def forward(self, batch):
+                return batch["x"] * 2
+
+        model = DictBatchModel()
+        model_inputs = _prepare_model_inputs(
+            model, {"batch": {"x": torch.tensor([1.0, 2.0])}}
+        )
+
+        self.assertEqual(model_inputs.export_args()[-1], {})
+        self.assertTrue(
+            _export_matches_pytorch(
+                model,
+                model_inputs,
+                opset=build.DEFAULT_ONNX_OPSET,
+                rtol=1.3e-6,
+                atol=1e-5,
+            )
+        )
+
+    def test_discovery_preserves_single_list_as_one_variadic_argument(self):
+        class VariadicModel(torch.nn.Module):
+            def forward(self, *xs):
+                return xs[0][0] + xs[0][1]
+
+        model = VariadicModel()
+        inputs = _bind_model_inputs(
+            model,
+            ([torch.tensor([1.0]), torch.tensor([2.0])],),
+            {},
+        )
+        self.assertIsInstance(inputs["xs"], tuple)
+        self.assertEqual(len(inputs["xs"]), 1)
+        self.assertIsInstance(inputs["xs"][0], list)
+
+        model_inputs = _prepare_model_inputs(model, inputs)
+        self.assertEqual(len(model_inputs.args), 1)
+        self.assertIsInstance(model_inputs.args[0], list)
+        self.assertTrue(
+            _export_matches_pytorch(
+                model,
+                model_inputs,
+                opset=build.DEFAULT_ONNX_OPSET,
+                rtol=1.3e-6,
+                atol=1e-5,
+            )
+        )
+
+    def test_flattened_onnx_input_names_are_unique(self):
+        class CollidingNamesModel(torch.nn.Module):
+            def forward(self, x, x_0):
+                return x[0] + x_0
+
+        model = CollidingNamesModel()
+        model_inputs = _prepare_model_inputs(
+            model,
+            {
+                "x": [torch.tensor([1.0])],
+                "x_0": torch.tensor([2.0]),
+            },
+        )
+
+        flattened = _flatten_onnx_inputs(model_inputs)
+        names = [name for name, _ in flattened]
+        self.assertEqual(names, ["x_0", "x_0_1"])
+        self.assertEqual(len(names), len(set(names)))
+        self.assertTrue(
+            _export_matches_pytorch(
+                model,
+                model_inputs,
+                opset=build.DEFAULT_ONNX_OPSET,
+                rtol=1.3e-6,
+                atol=1e-5,
+            )
+        )
+
     def test_isolates_inputs_preserves_binding_and_restores_module_modes(self):
         class InPlaceModel(torch.nn.Module):
             def __init__(self):
