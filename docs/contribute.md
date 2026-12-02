@@ -112,6 +112,8 @@ Please file any bugs or feature requests you have as an [Issue](https://github.c
 
 Contribute code by creating a pull request (PR). Your PR will be reviewed by one of the [repo maintainers](https://github.com/onnx/turnkeyml/blob/main/CODEOWNERS).
 
+All commits must include a `Signed-off-by` trailer to certify agreement with the [Developer Certificate of Origin](https://developercertificate.org/). Create signed-off commits with `git commit -s`; the trailer's name and email must match the commit author. If you have not pushed yet, add the trailer to your latest commit with `git commit --amend --no-edit --signoff`.
+
 Please have a discussion with the team before making major changes. The best way to start such a discussion is to file an [Issue](https://github.com/onnx/turnkeyml/issues) and seek a response from one of the [repo maintainers](https://github.com/onnx/turnkeyml/blob/main/CODEOWNERS).
 
 ## Testing
