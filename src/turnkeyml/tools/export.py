@@ -97,6 +97,12 @@ class _ExporterModel(torch.nn.Module):
 
 def _exporter_call(model, model_inputs: _ModelInputs):
     """Return a wrapper and args that bypass legacy keyword normalization."""
+    # ScriptModules already have a fixed scripted call schema. Wrapping one in
+    # an eager nn.Module makes the legacy exporter try to trace the scripted
+    # child as part of a new active trace, which PyTorch does not support.
+    if isinstance(model, torch.jit.ScriptModule):
+        return model, model_inputs.export_args()
+
     values = (*model_inputs.args, *model_inputs.kwargs.values())
     # The final empty dict is consumed as the legacy exporter's kwargs marker.
     # Actual dict inputs remain positional values passed through the wrapper.
@@ -243,6 +249,10 @@ def _flatten_onnx_inputs(model_inputs: _ModelInputs) -> list:
 def _to_numpy(value):
     if isinstance(value, torch.Tensor):
         return value.detach().cpu().numpy()
+    # TorchScript represents Python integers as int64. NumPy 1.x instead uses
+    # the platform C long for np.asarray(int), which is int32 on Windows.
+    if isinstance(value, int) and not isinstance(value, bool):
+        return np.asarray(value, dtype=np.int64)
     return np.asarray(value)
 
 

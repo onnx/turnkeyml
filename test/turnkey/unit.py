@@ -19,12 +19,19 @@ from turnkeyml.tools.export import (
     ExportPytorchModel,
     VerifyOnnxExporter,
     _ModelInputs,
+    _exporter_call,
     _export_matches_pytorch,
     _flatten_onnx_inputs,
     _outputs_match,
     _prepare_model_inputs,
+    _to_numpy,
 )
 from turnkeyml.tools.discovery.discover import _bind_model_inputs
+
+
+class _IntegerScalarModel(torch.nn.Module):
+    def forward(self, x: torch.Tensor, offset: int) -> torch.Tensor:
+        return x + offset
 
 
 class Testing(unittest.TestCase):
@@ -102,6 +109,74 @@ class Testing(unittest.TestCase):
 
 
 class ExportVerificationTesting(unittest.TestCase):
+    def test_scriptmodule_bypasses_eager_export_wrapper(self):
+        class IdentityModel(torch.nn.Module):
+            def forward(self, x):
+                return x
+
+        model = torch.jit.trace(IdentityModel(), (torch.tensor([1.0]),))
+        model_inputs = _prepare_model_inputs(model, {"x": torch.tensor([2.0])})
+
+        exporter_model, _ = _exporter_call(model, model_inputs)
+        self.assertIs(exporter_model, model)
+        self.assertTrue(
+            _export_matches_pytorch(
+                model,
+                model_inputs,
+                opset=build.DEFAULT_ONNX_OPSET,
+                rtol=1.3e-6,
+                atol=1e-5,
+            )
+        )
+
+    def test_scriptmodule_integer_scalar_uses_int64_runtime_feed(self):
+        model = torch.jit.script(_IntegerScalarModel())
+        model_inputs = _prepare_model_inputs(
+            model,
+            {"x": torch.tensor([1.0, 2.0]), "offset": 2},
+        )
+
+        self.assertEqual(_to_numpy(2).dtype, np.dtype(np.int64))
+        self.assertEqual(_to_numpy(True).dtype, np.dtype(np.bool_))
+        self.assertTrue(
+            _export_matches_pytorch(
+                model,
+                model_inputs,
+                opset=build.DEFAULT_ONNX_OPSET,
+                rtol=1.3e-6,
+                atol=1e-5,
+            )
+        )
+
+    def test_opset_8_export_cache_excludes_parameter_initializers(self):
+        class ParameterizedModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(2, 2, bias=False)
+
+            def forward(self, x):
+                return self.linear(x)
+
+        class RecordingState:
+            def __init__(self, cache_dir):
+                self.results = ParameterizedModel()
+                self.inputs = {"x": torch.tensor([[1.0, 2.0]])}
+                self.cache_dir = cache_dir
+                self.build_name = "opset-8-parameter-cache"
+                self.stats = {}
+
+            def save_stat(self, key, value):
+                self.stats[key] = value
+
+        with tempfile.TemporaryDirectory() as cache_dir:
+            state = RecordingState(cache_dir)
+            ExportPytorchModel().run(state, opset=8)
+
+            self.assertEqual(list(state.inputs), ["x"])
+            self.assertEqual(onnx_helpers.get_input_names(state.results), ["x"])
+            self.assertEqual(state.expected_input_shapes, {"x": (1, 2)})
+            self.assertEqual(state.expected_input_dtypes, {"x": "float32"})
+
     def test_cloned_inputs_preserve_aliases_inside_each_isolated_copy(self):
         leaf = torch.arange(4.0, requires_grad=True)
         tensor = leaf * 2
