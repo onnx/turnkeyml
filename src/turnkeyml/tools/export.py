@@ -2,7 +2,6 @@ import os
 import inspect
 import warnings
 import sys
-import copy
 import argparse
 import tempfile
 import traceback
@@ -60,7 +59,7 @@ class _ModelInputs:
     def clone(self):
         # One deepcopy call shares a memo across args and kwargs, preserving
         # repeated tensor identities and storage aliases within this clone.
-        args, kwargs = copy.deepcopy((self.args, self.kwargs))
+        args, kwargs = tensor_helpers.deepcopy_inputs((self.args, self.kwargs))
         return __class__(
             args=args,
             kwargs=kwargs,
@@ -78,6 +77,30 @@ class _ModelInputs:
 
     def named_values(self):
         return [*zip(self.arg_names, self.args), *self.kwargs.items()]
+
+
+class _ExporterModel(torch.nn.Module):
+    """Expose every bound model input positionally to the legacy exporter."""
+
+    def __init__(self, model, model_inputs: _ModelInputs):
+        super().__init__()
+        self.model = model
+        self.positional_count = len(model_inputs.args)
+        self.keyword_names = tuple(model_inputs.kwargs)
+        self.training = model.training
+
+    def forward(self, *values):
+        args = values[: self.positional_count]
+        kwargs = dict(zip(self.keyword_names, values[self.positional_count :]))
+        return self.model(*args, **kwargs)
+
+
+def _exporter_call(model, model_inputs: _ModelInputs):
+    """Return a wrapper and args that bypass legacy keyword normalization."""
+    values = (*model_inputs.args, *model_inputs.kwargs.values())
+    # The final empty dict is consumed as the legacy exporter's kwargs marker.
+    # Actual dict inputs remain positional values passed through the wrapper.
+    return _ExporterModel(model, model_inputs), (*values, {})
 
 
 def _prepare_model_inputs(model, inputs: dict) -> _ModelInputs:
@@ -110,11 +133,12 @@ def _prepare_model_inputs(model, inputs: dict) -> _ModelInputs:
         if parameter.kind == inspect.Parameter.VAR_KEYWORD:
             if parameter.name in inputs:
                 values = inputs[parameter.name]
-                if not isinstance(values, dict):
-                    raise ValueError(
-                        f"Variadic keyword input {parameter.name} must be a dict"
-                    )
-                kwargs.update(values)
+                if isinstance(values, dict):
+                    kwargs.update(values)
+                else:
+                    # Compatibility with the previously flattened discovery
+                    # representation for `model(extras=value)`.
+                    kwargs[parameter.name] = values
             continue
         if parameter.kind == inspect.Parameter.VAR_POSITIONAL:
             if parameter.name in inputs:
@@ -129,6 +153,20 @@ def _prepare_model_inputs(model, inputs: dict) -> _ModelInputs:
             continue
 
         if parameter.name not in inputs:
+            if parameter.default is not inspect.Parameter.empty:
+                if (
+                    parameter.kind
+                    in (
+                        inspect.Parameter.POSITIONAL_ONLY,
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    )
+                    and positional_open
+                ):
+                    args.append(parameter.default)
+                    arg_names.append(parameter.name)
+                else:
+                    kwargs[parameter.name] = parameter.default
+                continue
             if parameter.kind in (
                 inspect.Parameter.POSITIONAL_ONLY,
                 inspect.Parameter.POSITIONAL_OR_KEYWORD,
@@ -270,9 +308,10 @@ def _export_matches_pytorch(
 
         with tempfile.TemporaryDirectory() as temp_dir:
             onnx_file = os.path.join(temp_dir, "verify.onnx")
+            exporter_model, exporter_args = _exporter_call(model, export_inputs)
             torch.onnx.export(
-                model,
-                export_inputs.export_args(),
+                exporter_model,
+                exporter_args,
                 onnx_file,
                 input_names=input_names,
                 do_constant_folding=True,
@@ -354,10 +393,12 @@ class ExportPytorchModel(Tool):
         state.onnx_opset = opset
 
         model_inputs = _prepare_model_inputs(state.results, state.inputs).clone()
-        dummy_inputs = model_inputs.export_args()
-        dummy_input_names = tuple(
-            name for name, _ in _flatten_onnx_inputs(model_inputs)
-        )
+        flattened_inputs = _flatten_onnx_inputs(model_inputs)
+        dummy_input_names = tuple(name for name, _ in flattened_inputs)
+        cached_input_values = {
+            name: np.array(_to_numpy(value), copy=True)
+            for name, value in flattened_inputs
+        }
 
         # Send torch export warnings to stdout (and therefore the log file)
         # so that they don't fill up the command line
@@ -367,10 +408,11 @@ class ExportPytorchModel(Tool):
         # Export the model to ONNX
         output_path = base_onnx_file(state)
         os.makedirs(onnx_helpers.onnx_dir(state), exist_ok=True)
+        exporter_model, exporter_args = _exporter_call(state.results, model_inputs)
 
         torch.onnx.export(
-            state.results,
-            dummy_inputs,
+            exporter_model,
+            exporter_args,
             output_path,
             input_names=dummy_input_names,
             do_constant_folding=True,
@@ -381,6 +423,17 @@ class ExportPytorchModel(Tool):
 
         # Save output names to ensure we are preserving the order of the outputs
         state.expected_output_names = onnx_helpers.get_output_names(output_path)
+
+        # Downstream tools consume ONNX inputs, not the signature-bound PyTorch
+        # representation. Keep the cached values, names, and metadata aligned
+        # with the graph (which may omit unused model arguments).
+        state.inputs = {
+            name: cached_input_values[name]
+            for name in onnx_helpers.get_input_names(output_path)
+        }
+        state.expected_input_shapes, state.expected_input_dtypes = (
+            build.get_shapes_and_dtypes(state.inputs)
+        )
 
         # Restore default warnings behavior
         warnings.showwarning = default_warnings

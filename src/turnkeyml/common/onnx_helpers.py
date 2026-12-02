@@ -47,6 +47,15 @@ def get_output_names(
     return [node.name for node in onnx_model.graph.output]  # pylint: disable=no-member
 
 
+def get_input_names(
+    onnx_model: Union[str, onnx.ModelProto],
+):  # pylint: disable=no-member
+    """Return graph input names in ONNX order."""
+    if not isinstance(onnx_model, onnx.ModelProto):  # pylint: disable=no-member
+        onnx_model = onnx.load(onnx_model)
+    return [node.name for node in onnx_model.graph.input]  # pylint: disable=no-member
+
+
 def parameter_count(model):
     weights = model.graph.initializer
     parameter_count = 0

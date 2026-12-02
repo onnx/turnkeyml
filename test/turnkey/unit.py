@@ -5,12 +5,15 @@ Miscellaneous unit tests
 import unittest
 import os
 import sys
+import tempfile
 from unittest.mock import patch
 
 import numpy as np
 import torch
 import turnkeyml.common.filesystem as filesystem
 import turnkeyml.common.build as build
+import turnkeyml.common.onnx_helpers as onnx_helpers
+import turnkeyml.common.tensor_helpers as tensor_helpers
 from turnkeyml.cli.parser_helpers import decode_args, encode_args
 from turnkeyml.tools.export import (
     ExportPytorchModel,
@@ -100,7 +103,8 @@ class Testing(unittest.TestCase):
 
 class ExportVerificationTesting(unittest.TestCase):
     def test_cloned_inputs_preserve_aliases_inside_each_isolated_copy(self):
-        tensor = torch.arange(4.0)
+        leaf = torch.arange(4.0, requires_grad=True)
+        tensor = leaf * 2
         view = tensor[1:]
         model_inputs = _ModelInputs(
             args=([tensor, tensor, view],),
@@ -119,6 +123,41 @@ class ExportVerificationTesting(unittest.TestCase):
         self.assertNotEqual(
             tensor.untyped_storage().data_ptr(),
             cloned.args[0][0].untyped_storage().data_ptr(),
+        )
+        self.assertFalse(cloned.args[0][0].requires_grad)
+
+        class IdentityModel(torch.nn.Module):
+            def forward(self, x):
+                return x
+
+        discovered = _bind_model_inputs(IdentityModel(), (tensor,), {})
+        self.assertFalse(discovered["x"].requires_grad)
+
+    def test_variadic_keywords_keep_their_own_namespace(self):
+        class VariadicKeywordModel(torch.nn.Module):
+            def forward(self, x, /, **extras):
+                return x + extras["x"]
+
+        model = VariadicKeywordModel()
+        inputs = _bind_model_inputs(
+            model,
+            (torch.tensor([1.0]),),
+            {"x": torch.tensor([2.0])},
+        )
+
+        self.assertEqual(list(inputs), ["x", "extras"])
+        self.assertEqual(list(inputs["extras"]), ["x"])
+        self.assertIn("extras[x]", build.get_shapes_and_dtypes(inputs)[0])
+        model_inputs = _prepare_model_inputs(model, inputs)
+        self.assertEqual(list(model_inputs.kwargs), ["x"])
+        self.assertTrue(
+            _export_matches_pytorch(
+                model,
+                model_inputs,
+                opset=build.DEFAULT_ONNX_OPSET,
+                rtol=1.3e-6,
+                atol=1e-5,
+            )
         )
 
     def test_final_positional_dict_is_not_treated_as_exporter_kwargs(self):
@@ -169,6 +208,44 @@ class ExportVerificationTesting(unittest.TestCase):
                 atol=1e-5,
             )
         )
+
+    def test_export_caches_flattened_onnx_inputs_and_metadata(self):
+        class VariadicModel(torch.nn.Module):
+            def forward(self, *xs):
+                return xs[0] * 2
+
+        class RecordingState:
+            def __init__(self, cache_dir):
+                self.results = VariadicModel()
+                self.inputs = _bind_model_inputs(
+                    self.results, (torch.tensor([1.0], dtype=torch.float32),), {}
+                )
+                self.cache_dir = cache_dir
+                self.build_name = "variadic-input-cache"
+                self.stats = {}
+
+            def save_stat(self, key, value):
+                self.stats[key] = value
+
+        with tempfile.TemporaryDirectory() as cache_dir:
+            state = RecordingState(cache_dir)
+            ExportPytorchModel().run(state)
+
+            self.assertEqual(list(state.inputs), ["xs_0"])
+            self.assertEqual(state.expected_input_shapes, {"xs_0": (1,)})
+            self.assertEqual(state.expected_input_dtypes, {"xs_0": "float32"})
+
+            inputs_file = onnx_helpers.original_inputs_file(
+                state.cache_dir, state.build_name
+            )
+            saved_inputs = np.load(inputs_file, allow_pickle=True)
+            self.assertEqual(list(saved_inputs[0]), ["xs_0"])
+            self.assertEqual(saved_inputs[0]["xs_0"].dtype, np.float32)
+
+            converted = tensor_helpers.save_inputs(
+                saved_inputs, inputs_file, downcast=True
+            )
+            self.assertEqual(converted[0]["xs_0"].dtype, np.float16)
 
     def test_flattened_onnx_input_names_are_unique(self):
         class CollidingNamesModel(torch.nn.Module):
@@ -236,16 +313,16 @@ class ExportVerificationTesting(unittest.TestCase):
 
     def test_verifies_numeric_scalar_inputs(self):
         class ScalarModel(torch.nn.Module):
-            def forward(self, x, scale):
+            def forward(self, x, scale=2.5):
                 return x * scale
 
         model = ScalarModel()
+        model_inputs = _prepare_model_inputs(model, {"x": torch.tensor([1.0, 2.0])})
+        self.assertEqual(model_inputs.arg_names, ("x", "scale"))
         self.assertTrue(
             _export_matches_pytorch(
                 model,
-                _prepare_model_inputs(
-                    model, {"x": torch.tensor([1.0, 2.0]), "scale": 2.5}
-                ),
+                model_inputs,
                 opset=build.DEFAULT_ONNX_OPSET,
                 rtol=1.3e-6,
                 atol=1e-5,

@@ -1,5 +1,4 @@
 import argparse
-import copy
 import os
 import inspect
 from typing import Optional, List
@@ -7,6 +6,7 @@ from turnkeyml.tools import FirstTool
 import turnkeyml.common.build as build
 import turnkeyml.common.exceptions as exp
 import turnkeyml.common.filesystem as fs
+import turnkeyml.common.tensor_helpers as tensor_helpers
 from turnkeyml.tools.discovery.script import (
     evaluate_script,
     TracerArgs,
@@ -22,21 +22,11 @@ def _bind_model_inputs(model, args: tuple, kwargs: dict) -> dict:
     """Copy an invocation into the signature-bound representation used by tools."""
     signature = inspect.signature(model.forward)
     bound_arguments = signature.bind(*args, **kwargs).arguments
-    inputs = {}
+    inputs = dict(bound_arguments)
 
-    for name, value in bound_arguments.items():
-        parameter = signature.parameters[name]
-        if parameter.kind == inspect.Parameter.VAR_KEYWORD:
-            # Keep the existing top-level representation for **kwargs consumers.
-            inputs.update(value)
-        else:
-            # BoundArguments always represents *args as a tuple. Keeping that
-            # tuple makes a single list argument distinguishable from many args.
-            inputs[name] = value
-
-    # Copy the complete structure at once so repeated tensors and views retain
-    # their alias relationships inside the copied invocation.
-    return copy.deepcopy(inputs)
+    # BoundArguments represents *args as a tuple and **kwargs as a nested dict,
+    # preserving both variadic boundaries and otherwise-colliding names.
+    return tensor_helpers.deepcopy_inputs(inputs)
 
 
 class Discover(FirstTool):
