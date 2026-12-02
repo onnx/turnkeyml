@@ -5,9 +5,20 @@ Miscellaneous unit tests
 import unittest
 import os
 import sys
+from unittest.mock import patch
+
+import numpy as np
+import torch
 import turnkeyml.common.filesystem as filesystem
 import turnkeyml.common.build as build
 from turnkeyml.cli.parser_helpers import decode_args, encode_args
+from turnkeyml.tools.export import (
+    ExportPytorchModel,
+    VerifyOnnxExporter,
+    _export_matches_pytorch,
+    _outputs_match,
+    _prepare_model_inputs,
+)
 
 
 class Testing(unittest.TestCase):
@@ -79,9 +90,121 @@ class Testing(unittest.TestCase):
         encoded_value = ["arg1::[value1,value2]", "arg2::value1", "flag_arg"]
         decoded_value = decode_args(encoded_value)
         reencoded_value = encode_args(decoded_value)
-        assert (
-            reencoded_value == encoded_value
-        ), f"input: {encoded_value}, decoded: {decoded_value}, reencoded_value: {reencoded_value}"
+        assert reencoded_value == encoded_value, (
+            f"input: {encoded_value}, decoded: {decoded_value}, reencoded_value: {reencoded_value}"
+        )
+
+
+class ExportVerificationTesting(unittest.TestCase):
+    def test_isolates_inputs_preserves_binding_and_restores_module_modes(self):
+        class InPlaceModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.child = torch.nn.BatchNorm1d(2)
+
+            def forward(self, x, y):
+                x.add_(1)
+                return x - y
+
+        model = InPlaceModel()
+        model.train()
+        model.child.eval()
+        x = torch.tensor([1.0, 2.0])
+        y = torch.tensor([0.25, 0.5])
+
+        # Discovery historically inserted keyword arguments before positional
+        # arguments. Binding must follow the forward signature, not dict order.
+        model_inputs = _prepare_model_inputs(model, {"y": y, "x": x})
+        self.assertIs(model_inputs.args[0], x)
+        self.assertIs(model_inputs.args[1], y)
+
+        self.assertTrue(
+            _export_matches_pytorch(
+                model,
+                model_inputs,
+                opset=build.DEFAULT_ONNX_OPSET,
+                rtol=1.3e-6,
+                atol=1e-5,
+            )
+        )
+        torch.testing.assert_close(x, torch.tensor([1.0, 2.0]))
+        torch.testing.assert_close(y, torch.tensor([0.25, 0.5]))
+        self.assertTrue(model.training)
+        self.assertFalse(model.child.training)
+
+    def test_verifies_numeric_scalar_inputs(self):
+        class ScalarModel(torch.nn.Module):
+            def forward(self, x, scale):
+                return x * scale
+
+        model = ScalarModel()
+        self.assertTrue(
+            _export_matches_pytorch(
+                model,
+                _prepare_model_inputs(
+                    model, {"x": torch.tensor([1.0, 2.0]), "scale": 2.5}
+                ),
+                opset=build.DEFAULT_ONNX_OPSET,
+                rtol=1.3e-6,
+                atol=1e-5,
+            )
+        )
+
+    def test_output_contract_mismatches_are_invalid(self):
+        expected = [torch.ones(3, dtype=torch.float32)]
+        self.assertFalse(
+            _outputs_match(
+                [np.ones(3, dtype=np.float32), np.ones(1, dtype=np.float32)],
+                expected,
+                rtol=1.3e-6,
+                atol=1e-5,
+            )
+        )
+        self.assertFalse(
+            _outputs_match(
+                [np.array(1.0, dtype=np.float32)],
+                expected,
+                rtol=1.3e-6,
+                atol=1e-5,
+            )
+        )
+        self.assertFalse(
+            _outputs_match(
+                [np.ones(3, dtype=np.float64)],
+                expected,
+                rtol=1.3e-6,
+                atol=1e-5,
+            )
+        )
+
+    def test_verification_uses_export_command_opset(self):
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return x
+
+        class RecordingState:
+            def __init__(self):
+                self.results = Model()
+                self.inputs = {"x": torch.ones(1)}
+                self.sequence_info = {
+                    VerifyOnnxExporter.unique_name: [],
+                    ExportPytorchModel.unique_name: ["--opset", "15"],
+                }
+                self.stats = {}
+
+            def save_stat(self, key, value):
+                self.stats[key] = value
+
+        state = RecordingState()
+        with patch(
+            "turnkeyml.tools.export._export_matches_pytorch", return_value=True
+        ) as export_matches:
+            VerifyOnnxExporter().run(state)
+
+        self.assertEqual(export_matches.call_args.kwargs["opset"], 15)
+        self.assertEqual(
+            state.stats[filesystem.Keys.TORCH_ONNX_EXPORT_VALIDITY], "valid"
+        )
 
 
 if __name__ == "__main__":

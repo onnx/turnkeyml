@@ -6,6 +6,9 @@ import copy
 import argparse
 import tempfile
 import traceback
+from dataclasses import dataclass
+from numbers import Number
+
 import numpy as np
 import onnxruntime
 import torch
@@ -48,62 +51,172 @@ def _flatten_tensors(values) -> list:
     return []
 
 
-def _export_matches_pytorch(
-    model, input_args: tuple, opset: int, rtol: float, atol: float
-) -> bool:
-    """
-    Export the model with the TorchScript exporter, run the ONNX file with
-    ONNX Runtime, and compare its outputs with the PyTorch model's outputs.
-    """
-    input_tensors = _flatten_tensors(input_args)
-    input_names = [f"input_{index}" for index in range(len(input_tensors))]
+def _clone_value(value):
+    """Clone model inputs so one runtime cannot mutate another runtime's data."""
+    if isinstance(value, torch.Tensor):
+        return value.detach().clone()
+    if isinstance(value, dict):
+        return {key: _clone_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_clone_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_clone_value(item) for item in value)
+    return copy.deepcopy(value)
 
-    # The exporter traces the model in eval mode, so compare against eval mode
-    was_training = model.training
-    model.eval()
-    try:
-        with torch.no_grad():
-            expected = _flatten_tensors(model(*input_args))
-    finally:
-        model.train(was_training)
 
-    with tempfile.TemporaryDirectory() as temp_dir:
-        onnx_file = os.path.join(temp_dir, "verify.onnx")
-        torch.onnx.export(
-            model,
-            input_args,
-            onnx_file,
-            input_names=input_names,
-            do_constant_folding=True,
-            opset_version=opset,
-            verbose=False,
-            **torchscript_exporter_kwargs(),
+@dataclass(frozen=True)
+class _ModelInputs:
+    args: tuple
+    kwargs: dict
+    arg_names: tuple
+
+    def clone(self):
+        return __class__(
+            args=_clone_value(self.args),
+            kwargs=_clone_value(self.kwargs),
+            arg_names=self.arg_names,
         )
 
-        session = onnxruntime.InferenceSession(
-            onnx_file, providers=["CPUExecutionProvider"]
-        )
-        # The exporter drops inputs that the graph does not use
-        feeds = dict(zip(input_names, input_tensors))
-        actual = session.run(
-            None,
-            {
-                graph_input.name: feeds[graph_input.name].detach().cpu().numpy()
-                for graph_input in session.get_inputs()
-            },
+    def export_args(self) -> tuple:
+        """Encode keyword arguments as required by the TorchScript exporter."""
+        if self.kwargs:
+            return (*self.args, self.kwargs)
+        return self.args
+
+    def named_values(self):
+        return [*zip(self.arg_names, self.args), *self.kwargs.items()]
+
+
+def _prepare_model_inputs(model, inputs: dict) -> _ModelInputs:
+    """Bind named discovered inputs to a model call in signature order."""
+    if isinstance(model, torch.jit.ScriptModule):
+        return _ModelInputs(
+            args=tuple(inputs.values()),
+            kwargs={},
+            arg_names=tuple(inputs.keys()),
         )
 
-    if len(actual) != len(expected):
+    parameters = inspect.signature(model.forward).parameters
+    accepts_extra_keywords = any(
+        parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+    unknown_inputs = [name for name in inputs if name not in parameters]
+    if unknown_inputs and not accepts_extra_keywords:
         raise ValueError(
+            f"Input names {unknown_inputs} not found in the model's forward method. "
+            f"Available input names are: {list(parameters)}"
+        )
+
+    args = []
+    arg_names = []
+    kwargs = {}
+    positional_open = True
+
+    for parameter in parameters.values():
+        if parameter.kind == inspect.Parameter.VAR_KEYWORD:
+            continue
+        if parameter.kind == inspect.Parameter.VAR_POSITIONAL:
+            if parameter.name in inputs:
+                values = inputs[parameter.name]
+                if not isinstance(values, (list, tuple)):
+                    values = (values,)
+                for index, value in enumerate(values):
+                    args.append(value)
+                    arg_names.append(f"{parameter.name}_{index}")
+            continue
+
+        if parameter.name not in inputs:
+            if parameter.kind in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            ):
+                positional_open = False
+            continue
+
+        value = inputs[parameter.name]
+        if parameter.kind == inspect.Parameter.POSITIONAL_ONLY:
+            if not positional_open:
+                raise ValueError(
+                    f"Cannot bind positional-only input {parameter.name} after an "
+                    "omitted positional parameter"
+                )
+            args.append(value)
+            arg_names.append(parameter.name)
+        elif (
+            parameter.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD
+            and positional_open
+        ):
+            args.append(value)
+            arg_names.append(parameter.name)
+        else:
+            kwargs[parameter.name] = value
+
+    for name in unknown_inputs:
+        kwargs[name] = inputs[name]
+
+    return _ModelInputs(tuple(args), kwargs, tuple(arg_names))
+
+
+def _flatten_onnx_inputs(model_inputs: _ModelInputs) -> list:
+    """Return named tensor and numeric inputs in TorchScript flattening order."""
+
+    def flatten(name, value):
+        if isinstance(value, (torch.Tensor, Number, np.generic)):
+            return [(name, value)]
+        if isinstance(value, dict):
+            return [
+                item
+                for key, child in value.items()
+                for item in flatten(f"{name}_{key}", child)
+            ]
+        if isinstance(value, (list, tuple)):
+            return [
+                item
+                for index, child in enumerate(value)
+                for item in flatten(f"{name}_{index}", child)
+            ]
+        return []
+
+    return [
+        item
+        for name, value in model_inputs.named_values()
+        for item in flatten(name, value)
+    ]
+
+
+def _to_numpy(value):
+    if isinstance(value, torch.Tensor):
+        return value.detach().cpu().numpy()
+    return np.asarray(value)
+
+
+def _outputs_match(actual: list, expected: list, rtol: float, atol: float) -> bool:
+    if len(actual) != len(expected):
+        print(
             f"The ONNX model has {len(actual)} outputs, "
             f"but the PyTorch model has {len(expected)}"
         )
+        return False
 
     for actual_output, expected_output in zip(actual, expected):
+        expected_array = expected_output.detach().cpu().numpy()
+        if actual_output.shape != expected_array.shape:
+            print(
+                "ONNX Runtime and PyTorch output shapes differ: "
+                f"{actual_output.shape} != {expected_array.shape}"
+            )
+            return False
+        if actual_output.dtype != expected_array.dtype:
+            print(
+                "ONNX Runtime and PyTorch output dtypes differ: "
+                f"{actual_output.dtype} != {expected_array.dtype}"
+            )
+            return False
         try:
             np.testing.assert_allclose(
                 actual_output,
-                expected_output.detach().cpu().numpy(),
+                expected_array,
                 rtol=rtol,
                 atol=atol,
             )
@@ -112,6 +225,61 @@ def _export_matches_pytorch(
             return False
 
     return True
+
+
+def _export_matches_pytorch(
+    model, model_inputs: _ModelInputs, opset: int, rtol: float, atol: float
+) -> bool:
+    """
+    Export the model with the TorchScript exporter, run the ONNX file with
+    ONNX Runtime, and compare its outputs with the PyTorch model's outputs.
+    """
+    reference_inputs = model_inputs.clone()
+    export_inputs = model_inputs.clone()
+    runtime_inputs = model_inputs.clone()
+    flattened_inputs = _flatten_onnx_inputs(runtime_inputs)
+    input_names = [name for name, _ in flattened_inputs]
+    input_values = {name: value for name, value in flattened_inputs}
+
+    # The exporter traces in eval mode. Preserve mixed per-submodule modes so
+    # verification does not alter the model used by later tools.
+    training_modes = [(module, module.training) for module in model.modules()]
+    try:
+        model.eval()
+        with torch.no_grad():
+            expected = _flatten_tensors(
+                model(*reference_inputs.args, **reference_inputs.kwargs)
+            )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            onnx_file = os.path.join(temp_dir, "verify.onnx")
+            torch.onnx.export(
+                model,
+                export_inputs.export_args(),
+                onnx_file,
+                input_names=input_names,
+                do_constant_folding=True,
+                opset_version=opset,
+                verbose=False,
+                **torchscript_exporter_kwargs(),
+            )
+
+            session = onnxruntime.InferenceSession(
+                onnx_file, providers=["CPUExecutionProvider"]
+            )
+            # The exporter drops inputs that the graph does not use.
+            actual = session.run(
+                None,
+                {
+                    graph_input.name: _to_numpy(input_values[graph_input.name])
+                    for graph_input in session.get_inputs()
+                },
+            )
+    finally:
+        for module, training in training_modes:
+            module.training = training
+
+    return _outputs_match(actual, expected, rtol, atol)
 
 
 def base_onnx_file(state: State):
@@ -168,51 +336,11 @@ class ExportPytorchModel(Tool):
 
         state.onnx_opset = opset
 
-        # The `torch.onnx.export()` function accepts a tuple of positional inputs
-        # followed by a dictionary with all keyword inputs.
-        # The dictionary must be last item in tuple.
-        user_provided_args = list(state.inputs.keys())
-
-        if isinstance(state.results, torch.nn.Module):
-            # Validate user provided args
-            all_args = list(inspect.signature(state.results.forward).parameters.keys())
-
-            for inp in user_provided_args:
-                if inp not in all_args:
-                    msg = f"""
-                    Input name {inp} not found in the model's forward method. Available
-                    input names are: {all_args}"
-                    """
-                    raise ValueError(msg)
-
-            # Most pytorch models have args that are kind = positional_or_keyword.
-            # The `torch.onnx.export()` function accepts model args as
-            #     (all_positional_args_value,{keyword_arg:value}).
-            # To map the input_args correctly and to build an accurate model
-            # the order of the input_names must reflect the order of the model args.
-
-            # Collect order of pytorch model args.
-            all_args_order_mapping = {arg: idx for idx, arg in enumerate(all_args)}
-
-            # Sort the user provided inputs with respect to model args and store as tuple.
-            sorted_user_inputs = sorted(
-                user_provided_args, key=lambda x: all_args_order_mapping[x]
-            )
-            dummy_input_names = tuple(sorted_user_inputs)
-
-            # If a single input is provided torch.onnx.export will
-            # not accept a dictionary, so pop the first arg
-            user_args = copy.deepcopy(state.inputs)
-            first_input = user_args.pop(dummy_input_names[0])
-
-            # Create tuple: (first input, {rest of user_args dict as keyword args})
-            dummy_inputs = (first_input, user_args)
-
-        else:  # state.results is a torch.jit.ScriptModule
-            dummy_inputs = tuple(state.inputs.values())
-
-            # Collect input names
-            dummy_input_names = tuple(state.inputs.keys())
+        model_inputs = _prepare_model_inputs(state.results, state.inputs).clone()
+        dummy_inputs = model_inputs.export_args()
+        dummy_input_names = tuple(
+            name for name, _ in _flatten_onnx_inputs(model_inputs)
+        )
 
         # Send torch export warnings to stdout (and therefore the log file)
         # so that they don't fill up the command line
@@ -308,13 +436,22 @@ class VerifyOnnxExporter(Tool):
         try:
             # Tolerance levels for the torch export are recommended by Pytorch here:
             # https://pytorch.org/docs/stable/testing.html#module-torch.testing
-            # The model receives the inputs as positional arguments, as with
-            # torch.onnx.verification.find_mismatch(), which PyTorch 2.9 removed.
-            # This tool runs before export-pytorch, which sets state.onnx_opset.
+            # This tool normally runs before export-pytorch, so resolve that
+            # tool's requested opset from the recorded sequence arguments.
+            opset = getattr(state, "onnx_opset", None)
+            if opset is None:
+                export_args = (state.sequence_info or {}).get(
+                    ExportPytorchModel.unique_name
+                )
+                if export_args is None:
+                    opset = build.DEFAULT_ONNX_OPSET
+                else:
+                    opset = ExportPytorchModel.parser().parse_args(export_args).opset
+
             if _export_matches_pytorch(
                 state.results,
-                tuple(state.inputs.values()),
-                opset=getattr(state, "onnx_opset", build.DEFAULT_ONNX_OPSET),
+                _prepare_model_inputs(state.results, state.inputs),
+                opset=opset,
                 rtol=1.3e-6,
                 atol=1e-5,
             ):
