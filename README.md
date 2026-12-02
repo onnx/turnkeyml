@@ -2,15 +2,21 @@
 
 [![Turnkey tests](https://github.com/onnx/turnkeyml/actions/workflows/test_turnkey.yml/badge.svg)](https://github.com/onnx/turnkeyml/tree/main/test "Check out our tests")
 [![OS - Windows | Linux](https://img.shields.io/badge/OS-windows%20%7C%20linux-blue)](https://github.com/onnx/turnkeyml/blob/main/docs/install.md "Check out our instructions")
-[![Python 3.11](https://img.shields.io/badge/Python-3.11-blue?logo=python&logoColor=white)](docs/install.md)
+[![Python 3.11](https://img.shields.io/badge/Python-3.11-blue?logo=python&logoColor=white)](https://github.com/onnx/turnkeyml/blob/main/docs/install.md)
 
 TurnkeyML provides a no-code CLI for ONNX workflows. Use `turnkey` to discover
 PyTorch models, export them to ONNX, and run tools in configurable sequences.
 
 ## Installation
 
-The current source requires **Python 3.11** and is tested on Windows and Linux.
-To install it from a source checkout:
+TurnkeyML requires **Python 3.11** and is tested on Windows and Linux. Install
+it from PyPI:
+
+```bash
+python -m pip install turnkeyml
+```
+
+To work on TurnkeyML itself, install it from a source checkout instead:
 
 ```bash
 git clone https://github.com/onnx/turnkeyml.git
@@ -18,12 +24,20 @@ cd turnkeyml
 python -m pip install -e .
 ```
 
-See the [installation guide](docs/install.md) for environment setup and optional
+See the [installation guide](https://github.com/onnx/turnkeyml/blob/main/docs/install.md) for environment setup and optional
 model and Slurm dependencies.
 
 ## Quick start
 
-From the repository root, discover and export the included self-test model:
+Discover and export the self-test model that is installed with TurnkeyML.
+`turnkey models-location --quiet` prints the location of the included models;
+the command works in both Bash and PowerShell:
+
+```bash
+turnkey -i "$(turnkey models-location --quiet)/selftest/linear.py" discover export-pytorch
+```
+
+In a source checkout, you can use the path in the repository instead:
 
 ```bash
 turnkey -i models/selftest/linear.py discover export-pytorch
@@ -42,10 +56,10 @@ turnkey export-pytorch -h
 
 ## Learn more
 
-- [Turnkey guide](docs/turnkey/README.md): workflows and concepts.
-- [Tools user guide](docs/turnkey/tools_user_guide.md): CLI and API reference.
-- [Examples](examples/turnkey/README.md) and [models](models/readme.md).
-- [Plugins](plugins/README.md): extend Turnkey with custom tools and devices.
+- [Turnkey guide](https://github.com/onnx/turnkeyml/blob/main/docs/turnkey/README.md): workflows and concepts.
+- [Tools user guide](https://github.com/onnx/turnkeyml/blob/main/docs/turnkey/tools_user_guide.md): CLI and API reference.
+- [Examples](https://github.com/onnx/turnkeyml/blob/main/examples/turnkey/README.md) and [models](https://github.com/onnx/turnkeyml/blob/main/models/readme.md).
+- [Plugins](https://github.com/onnx/turnkeyml/blob/main/plugins/README.md): extend Turnkey with custom tools and devices.
 
 ## Lemonade SDK
 
@@ -68,5 +82,5 @@ This project is licensed under the [Apache 2.0 License](https://github.com/onnx/
 
 ## Attribution
 
-TurnkeyML used code from other open source projects as a starting point (see [NOTICE.md](NOTICE.md)). Thank you Philip Colangelo, Derek Elkins, Jeremy Fowers, Dan Gard, Victoria Godsoe, Mark Heaps, Daniel Holanda, Brian Kurtz, Mariah Larwood, Philip Lassen, Andrew Ling, Adrian Macias, Gary Malik, Sarah Massengill, Ashwin Murthy, Hatice Ozen, Tim Sears, Sean Settle, Krishna Sivakumar, Aviv Weinstein, Xueli Xao, Bill Xing, and Lev Zlotnik for your contributions to that work.
+TurnkeyML used code from other open source projects as a starting point (see [NOTICE.md](https://github.com/onnx/turnkeyml/blob/main/NOTICE.md)). Thank you Philip Colangelo, Derek Elkins, Jeremy Fowers, Dan Gard, Victoria Godsoe, Mark Heaps, Daniel Holanda, Brian Kurtz, Mariah Larwood, Philip Lassen, Andrew Ling, Adrian Macias, Gary Malik, Sarah Massengill, Ashwin Murthy, Hatice Ozen, Tim Sears, Sean Settle, Krishna Sivakumar, Aviv Weinstein, Xueli Xao, Bill Xing, and Lev Zlotnik for your contributions to that work.
 
