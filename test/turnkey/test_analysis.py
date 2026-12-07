@@ -3,7 +3,6 @@ Tests focused on the analysis capabilities of turnkey CLI
 """
 
 import os
-import unittest
 import glob
 import subprocess
 import numpy as np
@@ -11,6 +10,9 @@ from contextlib import redirect_stdout
 from unittest.mock import patch
 import io
 import sys
+
+import pytest
+
 from turnkeyml.cli.cli import main as turnkeycli
 from turnkeyml.parser import parse
 import turnkeyml.common.filesystem as filesystem
@@ -20,9 +22,9 @@ from turnkeyml.common.build import output_dir
 
 try:
     # pylint: disable=unused-import
-    import transformers
-    import timm
-except ImportError as e:
+    import transformers  # noqa: F401
+    import timm  # noqa: F401
+except ImportError:
     raise ImportError(
         "The Huggingface transformers and timm libraries are required for running this test. "
         "Install them with `pip install transformers timm`"
@@ -144,6 +146,24 @@ minimal_tokenizer = """
 }"""
 
 
+@pytest.fixture(scope="module", autouse=True)
+def analysis_test_environment(tmp_path_factory):
+    global cache_dir, corpus_dir
+
+    base_dir = tmp_path_factory.mktemp("turnkey-analysis")
+    cache_dir, corpus_dir = common.create_test_dir(
+        "analysis", test_scripts_dot_py, base_dir=str(base_dir)
+    )
+
+    with open(os.path.join(corpus_dir, "tokenizer.json"), "w", encoding="utf") as f:
+        f.write(minimal_tokenizer)
+
+
+@pytest.fixture(autouse=True)
+def reset_analysis_cache(analysis_test_environment):
+    filesystem.rmdir(cache_dir)
+
+
 def cache_is_lean(cache_dir, build_name):
     files = list(glob.glob(f"{cache_dir}/builds/{build_name}/**/*", recursive=True))
     is_lean = len([x for x in files if ".onnx" in x]) == 0
@@ -177,11 +197,7 @@ def check_discover_log(build_name: str, expected_content: str):
         assert expected_content in log_content, log_content
 
 
-class Testing(unittest.TestCase):
-    def setUp(self) -> None:
-        filesystem.rmdir(cache_dir)
-        return super().setUp()
-
+class TestAnalysis:
     def test_01_basic(self):
         pytorch_output = run_analysis(
             [
@@ -267,7 +283,9 @@ class Testing(unittest.TestCase):
         check_discover_log("linear_pytorch", f"Received arg {test_arg}")
 
     def test_07_valid_turnkey_args(self):
-        height, width, num_channels = parse(["height", "width", "num_channels"])
+        # Keep the application parser isolated from pytest's command-line options.
+        with patch.object(sys, "argv", ["turnkey"]):
+            height, width, num_channels = parse(["height", "width", "num_channels"])
         cmd = [
             "turnkey",
             "-i",
@@ -276,7 +294,7 @@ class Testing(unittest.TestCase):
             cache_dir,
             "discover",
             "--script-args",
-            f"--num_channels {num_channels+1}",
+            f"--num_channels {num_channels + 1}",
         ]
         subprocess.run(cmd)
         expected_output = str([height, width, num_channels + 1])
@@ -311,7 +329,7 @@ class Testing(unittest.TestCase):
         assert np.array_equal(output, (1, 0, 0))
 
     def test_10_activation(self):
-        with self.assertRaises(exp.ToolError):
+        with pytest.raises(exp.ToolError):
             run_analysis(
                 [
                     "turnkey",
@@ -409,13 +427,3 @@ class Testing(unittest.TestCase):
             ]
         )
         assert np.array_equal(output, (6, 0, 0))
-
-
-if __name__ == "__main__":
-    # Create a test directory
-    cache_dir, corpus_dir = common.create_test_dir("analysis", test_scripts_dot_py)
-
-    with open(os.path.join(corpus_dir, "tokenizer.json"), "w", encoding="utf") as f:
-        f.write(minimal_tokenizer)
-
-    unittest.main()

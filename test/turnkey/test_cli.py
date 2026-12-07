@@ -7,13 +7,13 @@ import shutil
 import glob
 import csv
 from typing import List, Union
-import unittest
 from unittest.mock import patch
 import sys
 import io
 from contextlib import redirect_stdout
 import yaml
 import platform
+import pytest
 import torch
 from turnkeyml.cli.cli import main as turnkeycli
 import turnkeyml.tools.report as report
@@ -63,13 +63,31 @@ inputs_2 = {"x": torch.rand(5)}
 input_tensor = torch.rand(10)
 
 
-class Testing(unittest.TestCase):
-    def setUp(self) -> None:
-        fs.rmdir(cache_dir)
-        fs.rmdir(new_cache_dir)
+@pytest.fixture(scope="module", autouse=True)
+def cli_test_environment(tmp_path_factory):
+    global cache_dir, corpus_dir, new_cache_dir, extras_dir
 
-        return super().setUp()
+    base_dir = tmp_path_factory.mktemp("turnkey-cli")
+    cache_dir, corpus_dir = common.create_test_dir("cli", base_dir=str(base_dir))
+    new_cache_dir = f"{cache_dir}2"
 
+    extras_dir = os.path.join(corpus_dir, "extras")
+    os.makedirs(extras_dir, exist_ok=True)
+
+    for key, value in common.extras_python(corpus_dir).items():
+        file_path = os.path.join(extras_dir, key)
+
+        with open(file_path, "w", encoding="utf") as f:
+            f.write(value)
+
+
+@pytest.fixture(autouse=True)
+def reset_cli_caches(cli_test_environment):
+    fs.rmdir(cache_dir)
+    fs.rmdir(new_cache_dir)
+
+
+class TestCLI:
     def test_001_cli_single(self):
         # Test the first model in the corpus
         test_script = list(common.test_scripts_dot_py.keys())[0]
@@ -286,12 +304,12 @@ class Testing(unittest.TestCase):
                 assert isinstance(stats_dict["parameters"], int), stats_dict[
                     "parameters"
                 ]
-                assert isinstance(
-                    stats_dict["onnx_input_dimensions"], dict
-                ), stats_dict["onnx_input_dimensions"]
-                assert isinstance(
-                    stats_dict["onnx_model_information"], dict
-                ), stats_dict["onnx_model_information"]
+                assert isinstance(stats_dict["onnx_input_dimensions"], dict), (
+                    stats_dict["onnx_input_dimensions"]
+                )
+                assert isinstance(stats_dict["onnx_model_information"], dict), (
+                    stats_dict["onnx_model_information"]
+                )
                 assert isinstance(stats_dict["onnx_ops_counter"], dict), stats_dict[
                     "onnx_ops_counter"
                 ]
@@ -350,7 +368,9 @@ class Testing(unittest.TestCase):
         assert_success_of_builds([test_script], cache_dir)
 
     # TODO: Investigate why this test is only failing on Windows CI
-    @unittest.skipIf(platform.system() == "Windows", "Windows CI only failure")
+    @pytest.mark.skipif(
+        platform.system() == "Windows", reason="Windows CI only failure"
+    )
     def test_08_cli_onnx_opset(self):
         # Test the first model in the corpus
         test_script = list(common.test_scripts_dot_py.keys())[0]
@@ -381,7 +401,7 @@ class Testing(unittest.TestCase):
         # Test the first model in the corpus
         test_script = list(common.test_scripts_dot_py.keys())[0]
 
-        with redirect_stdout(io.StringIO()) as f:
+        with redirect_stdout(io.StringIO()):
             testargs = [
                 "turnkey",
                 "-i",
@@ -400,9 +420,9 @@ class Testing(unittest.TestCase):
 
             assert_success_of_builds([test_script], cache_dir, check_perf=False)
 
-    @unittest.skipIf(
+    @pytest.mark.skipif(
         platform.system() == "Windows",
-        "Skipping, as torch.compile is not supported on Windows"
+        reason="Skipping, as torch.compile is not supported on Windows. "
         "Revisit when torch.compile for Windows is supported",
     )
     def test_010_skip_compiled(self):
@@ -428,7 +448,7 @@ class Testing(unittest.TestCase):
 
     def test_011_invalid_file_type(self):
         # Ensure that we get an error when running turnkey with invalid input_files
-        with self.assertRaises(SystemExit):
+        with pytest.raises(SystemExit):
             testargs = [
                 "turnkey",
                 "-i",
@@ -530,9 +550,9 @@ class Testing(unittest.TestCase):
 
     def test_015_non_existent_file(self):
         # Ensure we get an error when loading a non existent file
-        with self.assertRaises(exceptions.ArgError):
+        with pytest.raises(exceptions.ArgError):
             filename = "thou_shall_not_exist.py"
-            with redirect_stdout(io.StringIO()) as f:
+            with redirect_stdout(io.StringIO()):
                 testargs = [
                     "turnkey",
                     "-i",
@@ -546,9 +566,9 @@ class Testing(unittest.TestCase):
 
     def test_016_non_existent_file_prefix(self):
         # Ensure we get an error when loading a non existent file
-        with self.assertRaises(exceptions.ArgError):
+        with pytest.raises(exceptions.ArgError):
             file_prefix = "non_existent_prefix_*.py"
-            with redirect_stdout(io.StringIO()) as f:
+            with redirect_stdout(io.StringIO()):
                 testargs = [
                     "turnkey",
                     "-i",
@@ -579,9 +599,9 @@ class Testing(unittest.TestCase):
             turnkeycli()
 
         builds_found = assert_success_of_builds(["linear.py", "linear2.py"], cache_dir)
-        assert (
-            builds_found == 3
-        ), f"Expected 3 builds (1 for linear.py, 2 for linear2.py), but got {builds_found}."
+        assert builds_found == 3, (
+            f"Expected 3 builds (1 for linear.py, 2 for linear2.py), but got {builds_found}."
+        )
 
     def test_018_cli_timeout(self):
         """
@@ -684,23 +704,23 @@ class Testing(unittest.TestCase):
         linear_summary = summary[1]
         assert len(summary) == len(test_scripts)
         for elem in expected_cols:
-            assert (
-                elem in linear_summary
-            ), f"Couldn't find expected key {elem} in results spreadsheet"
+            assert elem in linear_summary, (
+                f"Couldn't find expected key {elem} in results spreadsheet"
+            )
 
         # Check whether all rows we expect to be populated are actually populated
-        assert (
-            linear_summary["model_name"] == "linear2"
-        ), f"Wrong model name found {linear_summary['model_name']}"
-        assert (
-            linear_summary["author"] == "turnkey"
-        ), f"Wrong author name found {linear_summary['author']}"
-        assert (
-            linear_summary["class"] == "TwoLayerModel"
-        ), f"Wrong class found {linear_summary['model_class']}"
-        assert (
-            linear_summary["hash"] == "80b93950"
-        ), f"Wrong hash found {linear_summary['hash']}"
+        assert linear_summary["model_name"] == "linear2", (
+            f"Wrong model name found {linear_summary['model_name']}"
+        )
+        assert linear_summary["author"] == "turnkey", (
+            f"Wrong author name found {linear_summary['author']}"
+        )
+        assert linear_summary["class"] == "TwoLayerModel", (
+            f"Wrong class found {linear_summary['model_class']}"
+        )
+        assert linear_summary["hash"] == "80b93950", (
+            f"Wrong hash found {linear_summary['hash']}"
+        )
 
         # Make sure the report.get_dict() API works
         result_dict = report.get_dict(
@@ -721,13 +741,13 @@ class Testing(unittest.TestCase):
                 assert tool in result["selected_sequence_of_tools"]
                 duration = result[f"tool_duration:{tool}"]
                 status = result[f"tool_status:{tool}"]
-                assert (
-                    status == "successful"
-                ), f"Unexpected status {status} for tool '{tool}'"
+                assert status == "successful", (
+                    f"Unexpected status {status} for tool '{tool}'"
+                )
                 try:
-                    assert (
-                        float(duration) > 0
-                    ), f"Tool {tool} has invalid duration '{duration}'"
+                    assert float(duration) > 0, (
+                        f"Tool {tool} has invalid duration '{duration}'"
+                    )
                 except ValueError:
                     # Catch the case where the value is not numeric
                     assert False, f"Tool {tool} has invalid duration {duration}"
@@ -831,20 +851,3 @@ class Testing(unittest.TestCase):
 
         test_script = selected_build + ".py"
         assert_success_of_builds([test_script], new_cache_dir, check_perf=False)
-
-
-if __name__ == "__main__":
-    # Create a cache directory a directory with test models
-    cache_dir, corpus_dir = common.create_test_dir("cli")
-    new_cache_dir = f"{cache_dir}2"
-
-    extras_dir = os.path.join(corpus_dir, "extras")
-    os.makedirs(extras_dir, exist_ok=True)
-
-    for key, value in common.extras_python(corpus_dir).items():
-        file_path = os.path.join(extras_dir, key)
-
-        with open(file_path, "w", encoding="utf") as f:
-            f.write(value)
-
-    unittest.main()

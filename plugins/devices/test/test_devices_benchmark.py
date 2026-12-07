@@ -1,18 +1,16 @@
-"""
-Tests focused on the benchmarking functionality of turnkey CLI
-"""
+"""Tests focused on the devices plugin benchmarking functionality."""
 
 import os
 import shutil
 import glob
 import csv
 from typing import List, Union
-import unittest
 from unittest.mock import patch
 import sys
 import io
 from contextlib import redirect_stdout
 import platform
+import pytest
 import torch
 from turnkeyml.cli.cli import main as turnkeycli
 import turnkeyml.tools.report as report
@@ -61,15 +59,35 @@ inputs_2 = {"x": torch.rand(5)}
 input_tensor = torch.rand(10)
 
 
-class Testing(unittest.TestCase):
-    def setUp(self) -> None:
-        fs.rmdir(cache_dir)
-        fs.rmdir(new_cache_dir)
+@pytest.fixture(scope="module", autouse=True)
+def benchmark_test_environment(tmp_path_factory):
+    global cache_dir, corpus_dir, new_cache_dir, extras_dir
 
-        return super().setUp()
+    base_dir = tmp_path_factory.mktemp("turnkey-benchmark")
+    cache_dir, corpus_dir = common.create_test_dir("benchmark", base_dir=str(base_dir))
+    new_cache_dir = f"{cache_dir}2"
 
+    extras_dir = os.path.join(corpus_dir, "extras")
+    os.makedirs(extras_dir, exist_ok=True)
+
+    for key, value in common.extras_python(corpus_dir).items():
+        file_path = os.path.join(extras_dir, key)
+
+        with open(file_path, "w", encoding="utf") as f:
+            f.write(value)
+
+
+@pytest.fixture(autouse=True)
+def reset_benchmark_caches(benchmark_test_environment):
+    fs.rmdir(cache_dir)
+    fs.rmdir(new_cache_dir)
+
+
+class TestBenchmark:
     # TODO: Investigate why this test is failing only on Windows CI failing
-    @unittest.skipIf(platform.system() == "Windows", "Windows CI only failure")
+    @pytest.mark.skipif(
+        platform.system() == "Windows", reason="Windows CI only failure"
+    )
     def test_001_cli_benchmark(self):
         # Test the first model in the corpus
         test_script = list(common.test_scripts_dot_py.keys())[0]
@@ -92,7 +110,7 @@ class Testing(unittest.TestCase):
 
     def test_002_runtimes(self):
         # Attempt to benchmark using an invalid runtime
-        with self.assertRaises(exceptions.ArgError):
+        with pytest.raises(exceptions.ArgError):
             testargs = [
                 "turnkey",
                 "-i",
@@ -179,7 +197,7 @@ class Testing(unittest.TestCase):
         # Test the first model in the corpus
         test_script = list(common.test_scripts_dot_py.keys())[0]
 
-        with redirect_stdout(io.StringIO()) as f:
+        with redirect_stdout(io.StringIO()):
             testargs = [
                 "turnkey",
                 "-i",
@@ -394,35 +412,35 @@ class Testing(unittest.TestCase):
         linear_summary = summary[1]
         assert len(summary) == len(test_scripts)
         for elem in expected_cols:
-            assert (
-                elem in linear_summary
-            ), f"Couldn't find expected key {elem} in results spreadsheet"
+            assert elem in linear_summary, (
+                f"Couldn't find expected key {elem} in results spreadsheet"
+            )
 
         # Check whether all rows we expect to be populated are actually populated
-        assert (
-            linear_summary["model_name"] == "linear2"
-        ), f"Wrong model name found {linear_summary['model_name']}"
-        assert (
-            linear_summary["author"] == "turnkey"
-        ), f"Wrong author name found {linear_summary['author']}"
-        assert (
-            linear_summary["class"] == "TwoLayerModel"
-        ), f"Wrong class found {linear_summary['model_class']}"
-        assert (
-            linear_summary["hash"] == "80b93950"
-        ), f"Wrong hash found {linear_summary['hash']}"
-        assert (
-            linear_summary["runtime"] == "ort"
-        ), f"Wrong runtime found {linear_summary['runtime']}"
-        assert (
-            linear_summary["device_type"] == "x86"
-        ), f"Wrong device type found {linear_summary['device_type']}"
-        assert (
-            float(linear_summary["mean_latency"]) > 0
-        ), f"latency must be >0, got {linear_summary['x86_latency']}"
-        assert (
-            float(linear_summary["throughput"]) > 100
-        ), f"throughput must be >100, got {linear_summary['throughput']}"
+        assert linear_summary["model_name"] == "linear2", (
+            f"Wrong model name found {linear_summary['model_name']}"
+        )
+        assert linear_summary["author"] == "turnkey", (
+            f"Wrong author name found {linear_summary['author']}"
+        )
+        assert linear_summary["class"] == "TwoLayerModel", (
+            f"Wrong class found {linear_summary['model_class']}"
+        )
+        assert linear_summary["hash"] == "80b93950", (
+            f"Wrong hash found {linear_summary['hash']}"
+        )
+        assert linear_summary["runtime"] == "ort", (
+            f"Wrong runtime found {linear_summary['runtime']}"
+        )
+        assert linear_summary["device_type"] == "x86", (
+            f"Wrong device type found {linear_summary['device_type']}"
+        )
+        assert float(linear_summary["mean_latency"]) > 0, (
+            f"latency must be >0, got {linear_summary['x86_latency']}"
+        )
+        assert float(linear_summary["throughput"]) > 100, (
+            f"throughput must be >100, got {linear_summary['throughput']}"
+        )
 
         # Make sure the report.get_dict() API works
         result_dict = report.get_dict(
@@ -443,13 +461,13 @@ class Testing(unittest.TestCase):
                 assert tool in result["selected_sequence_of_tools"]
                 duration = result[f"tool_duration:{tool}"]
                 status = result[f"tool_status:{tool}"]
-                assert (
-                    status == "successful"
-                ), f"Unexpected status {status} for tool '{tool}'"
+                assert status == "successful", (
+                    f"Unexpected status {status} for tool '{tool}'"
+                )
                 try:
-                    assert (
-                        float(duration) > 0
-                    ), f"Tool {tool} has invalid duration '{duration}'"
+                    assert float(duration) > 0, (
+                        f"Tool {tool} has invalid duration '{duration}'"
+                    )
                 except ValueError:
                     # Catch the case where the value is not numeric
                     assert False, f"Tool {tool} has invalid duration {duration}"
@@ -548,20 +566,3 @@ class Testing(unittest.TestCase):
         # Make sure the benchmark happened
         test_script = selected_build + ".py"
         assert_success_of_builds([test_script], new_cache_dir, check_perf=True)
-
-
-if __name__ == "__main__":
-    # Create a cache directory a directory with test models
-    cache_dir, corpus_dir = common.create_test_dir("benchmark")
-    new_cache_dir = f"{cache_dir}2"
-
-    extras_dir = os.path.join(corpus_dir, "extras")
-    os.makedirs(extras_dir, exist_ok=True)
-
-    for key, value in common.extras_python(corpus_dir).items():
-        file_path = os.path.join(extras_dir, key)
-
-        with open(file_path, "w", encoding="utf") as f:
-            f.write(value)
-
-    unittest.main()
