@@ -63,9 +63,7 @@ jobs:
         run: |
           ruff check plugins/devices/src
           ruff format --check plugins/devices/src
-      - name: Test with unittest
+      - name: Test with pytest
         shell: bash -el {0}
         run: |
-          python plugins/devices/test/unit.py
-          python plugins/devices/test/benchmark.py
-      
+          python -m pytest -q plugins/devices/test

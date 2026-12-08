@@ -3,14 +3,17 @@ Tests focused on the analysis capabilities of turnkey CLI
 """
 
 import os
-import unittest
 import glob
+import importlib.util
 import subprocess
 import numpy as np
 from contextlib import redirect_stdout
 from unittest.mock import patch
 import io
 import sys
+
+import pytest
+
 from turnkeyml.cli.cli import main as turnkeycli
 from turnkeyml.parser import parse
 import turnkeyml.common.filesystem as filesystem
@@ -18,11 +21,9 @@ import turnkeyml.common.test_helpers as common
 import turnkeyml.common.exceptions as exp
 from turnkeyml.common.build import output_dir
 
-try:
-    # pylint: disable=unused-import
-    import transformers
-    import timm
-except ImportError as e:
+# The generated test corpus imports these libraries, so fail early with a clear
+# message when they are missing.
+if any(importlib.util.find_spec(module) is None for module in ("transformers", "timm")):
     raise ImportError(
         "The Huggingface transformers and timm libraries are required for running this test. "
         "Install them with `pip install transformers timm`"
@@ -144,6 +145,24 @@ minimal_tokenizer = """
 }"""
 
 
+@pytest.fixture(scope="module", autouse=True)
+def analysis_test_environment(tmp_path_factory):
+    global cache_dir, corpus_dir
+
+    base_dir = tmp_path_factory.mktemp("turnkey-analysis")
+    cache_dir, corpus_dir = common.create_test_dir(
+        "analysis", test_scripts_dot_py, base_dir=str(base_dir)
+    )
+
+    with open(os.path.join(corpus_dir, "tokenizer.json"), "w", encoding="utf") as f:
+        f.write(minimal_tokenizer)
+
+
+@pytest.fixture(autouse=True)
+def reset_analysis_cache(analysis_test_environment):
+    filesystem.rmdir(cache_dir)
+
+
 def cache_is_lean(cache_dir, build_name):
     files = list(glob.glob(f"{cache_dir}/builds/{build_name}/**/*", recursive=True))
     is_lean = len([x for x in files if ".onnx" in x]) == 0
@@ -170,6 +189,22 @@ def run_analysis(args):
     return models_executed, 0, models_built
 
 
+def run_turnkey_discover(cmd: list[str], build_name: str):
+    """
+    Run a `turnkey ... discover` command whose input script defines no model.
+
+    Discover exits non-zero for such scripts ("No models discovered") even
+    when the script ran, so the exit code is not asserted. The discover log
+    is what the tests check; if it is missing, fail with the command output.
+    """
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    log_path = os.path.join(output_dir(cache_dir, build_name), "log_discover.txt")
+    assert os.path.isfile(log_path), (
+        f"turnkey exited with code {result.returncode} without writing "
+        f"{log_path}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    )
+
+
 def check_discover_log(build_name: str, expected_content: str):
     log_path = os.path.join(output_dir(cache_dir, build_name), "log_discover.txt")
     with open(log_path, "r", encoding="utf-8") as log_file:
@@ -177,11 +212,7 @@ def check_discover_log(build_name: str, expected_content: str):
         assert expected_content in log_content, log_content
 
 
-class Testing(unittest.TestCase):
-    def setUp(self) -> None:
-        filesystem.rmdir(cache_dir)
-        return super().setUp()
-
+class TestAnalysis:
     def test_01_basic(self):
         pytorch_output = run_analysis(
             [
@@ -267,7 +298,9 @@ class Testing(unittest.TestCase):
         check_discover_log("linear_pytorch", f"Received arg {test_arg}")
 
     def test_07_valid_turnkey_args(self):
-        height, width, num_channels = parse(["height", "width", "num_channels"])
+        # Keep the application parser isolated from pytest's command-line options.
+        with patch.object(sys, "argv", ["turnkey"]):
+            height, width, num_channels = parse(["height", "width", "num_channels"])
         cmd = [
             "turnkey",
             "-i",
@@ -276,9 +309,9 @@ class Testing(unittest.TestCase):
             cache_dir,
             "discover",
             "--script-args",
-            f"--num_channels {num_channels+1}",
+            f"--num_channels {num_channels + 1}",
         ]
-        subprocess.run(cmd)
+        run_turnkey_discover(cmd, "turnkey_parser")
         expected_output = str([height, width, num_channels + 1])
         check_discover_log("turnkey_parser", expected_output)
 
@@ -294,7 +327,7 @@ class Testing(unittest.TestCase):
             "--invalid_arg 123",
         ]
 
-        subprocess.run(cmd)
+        run_turnkey_discover(cmd, "turnkey_parser")
         check_discover_log("turnkey_parser", "error: unrecognized argument")
 
     def test_09_pipeline(self):
@@ -311,7 +344,7 @@ class Testing(unittest.TestCase):
         assert np.array_equal(output, (1, 0, 0))
 
     def test_10_activation(self):
-        with self.assertRaises(exp.ToolError):
+        with pytest.raises(exp.ToolError):
             run_analysis(
                 [
                     "turnkey",
@@ -412,10 +445,4 @@ class Testing(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    # Create a test directory
-    cache_dir, corpus_dir = common.create_test_dir("analysis", test_scripts_dot_py)
-
-    with open(os.path.join(corpus_dir, "tokenizer.json"), "w", encoding="utf") as f:
-        f.write(minimal_tokenizer)
-
-    unittest.main()
+    sys.exit(pytest.main([__file__]))
