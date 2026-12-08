@@ -4,6 +4,7 @@ Tests focused on the analysis capabilities of turnkey CLI
 
 import os
 import glob
+import importlib.util
 import subprocess
 import numpy as np
 from contextlib import redirect_stdout
@@ -20,11 +21,9 @@ import turnkeyml.common.test_helpers as common
 import turnkeyml.common.exceptions as exp
 from turnkeyml.common.build import output_dir
 
-try:
-    # pylint: disable=unused-import
-    import transformers  # noqa: F401
-    import timm  # noqa: F401
-except ImportError:
+# The generated test corpus imports these libraries, so fail early with a clear
+# message when they are missing.
+if any(importlib.util.find_spec(module) is None for module in ("transformers", "timm")):
     raise ImportError(
         "The Huggingface transformers and timm libraries are required for running this test. "
         "Install them with `pip install transformers timm`"
