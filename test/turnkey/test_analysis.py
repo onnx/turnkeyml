@@ -296,7 +296,7 @@ class TestAnalysis:
             "--script-args",
             f"--num_channels {num_channels + 1}",
         ]
-        subprocess.run(cmd)
+        subprocess.run(cmd, check=True)
         expected_output = str([height, width, num_channels + 1])
         check_discover_log("turnkey_parser", expected_output)
 
@@ -312,7 +312,16 @@ class TestAnalysis:
             "--invalid_arg 123",
         ]
 
-        subprocess.run(cmd)
+        # turnkey records the script's argparse failure in the discover log, so
+        # the exit code is not asserted. If no log was written, report why.
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        log_path = os.path.join(
+            output_dir(cache_dir, "turnkey_parser"), "log_discover.txt"
+        )
+        assert os.path.isfile(log_path), (
+            f"turnkey exited with code {result.returncode} without writing "
+            f"{log_path}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+        )
         check_discover_log("turnkey_parser", "error: unrecognized argument")
 
     def test_09_pipeline(self):
@@ -427,3 +436,7 @@ class TestAnalysis:
             ]
         )
         assert np.array_equal(output, (6, 0, 0))
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))

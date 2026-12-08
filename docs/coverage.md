@@ -10,12 +10,12 @@ On your main `tkml` environment, run `pip install coverage`.
 
 ### Gathering Results
 
-To gather results, cd into the test folder on `REPO_ROOT/test` and call `coverage run` on each of the tests as shown below.
+To gather results, run `pip install pytest`, then call `coverage run` on each of the test modules from `REPO_ROOT` as shown below.
 
 ```
-coverage run --data-file=.coverage_unit -m unittest unit.py
-coverage run --data-file=.coverage_analysis -m unittest analysis.py
-coverage run --data-file=.coverage_cli -m unittest cli.py
+coverage run --data-file=.coverage_unit -m pytest test/turnkey/test_unit.py
+coverage run --data-file=.coverage_analysis -m pytest test/turnkey/test_analysis.py
+coverage run --data-file=.coverage_cli -m pytest test/turnkey/test_cli.py
 ```
 
 ### Combining Results

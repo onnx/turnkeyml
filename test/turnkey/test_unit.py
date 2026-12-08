@@ -84,3 +84,7 @@ class TestUnit:
         assert reencoded_value == encoded_value, (
             f"input: {encoded_value}, decoded: {decoded_value}, reencoded_value: {reencoded_value}"
         )
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))

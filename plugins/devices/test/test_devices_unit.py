@@ -135,3 +135,7 @@ class TestDevicesUnit:
             log_contents = file.read()
         assert outside_stdout_msg in log_contents
         assert outside_stderr_msg in log_contents
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))

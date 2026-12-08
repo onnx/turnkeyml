@@ -19,9 +19,13 @@ The TurnkeyML source code has a few major top-level directories:
   - `src/turnkeyml/version.py`: defines the package version number.
   - `src/turnkeyml/state.py`: implements the `State` class.
   - `src/turnkeyml/files_api.py`: implements the `evaluate_files()` API, which is the top-level API called by the CLI.
-- `test`: tests for the TurnkeyML tools.
-  - `test/turnkey/analysis.py`: tests focusing on the `discover` `Tool`.
-  - `test/turnkey/cli.py`: tests focusing on top-level CLI features.
+- `test`: pytest tests for the TurnkeyML tools.
+  - `test/turnkey/test_unit.py`: unit tests for internal helpers.
+  - `test/turnkey/test_analysis.py`: tests focusing on the `discover` `Tool`.
+  - `test/turnkey/test_cli.py`: tests focusing on top-level CLI features.
+- `plugins/devices/test`: pytest tests for the devices plugin.
+  - `plugins/devices/test/test_devices_unit.py`: unit tests for the plugin.
+  - `plugins/devices/test/test_devices_benchmark.py`: end-to-end benchmarking tests.
 
 ## Tool Classes
 

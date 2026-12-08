@@ -63,6 +63,15 @@ inputs_2 = {"x": torch.rand(5)}
 input_tensor = torch.rand(10)
 
 
+def find_report(report_dir) -> str:
+    """Return the single report CSV that `turnkey report` wrote into report_dir."""
+    reports = glob.glob(os.path.join(str(report_dir), "*.csv"))
+    assert len(reports) == 1, (
+        f"Expected exactly one report CSV in {report_dir}, found {reports}"
+    )
+    return reports[0]
+
+
 @pytest.fixture(scope="module", autouse=True)
 def cli_test_environment(tmp_path_factory):
     global cache_dir, corpus_dir, new_cache_dir, extras_dir
@@ -603,7 +612,7 @@ class TestCLI:
             f"Expected 3 builds (1 for linear.py, 2 for linear2.py), but got {builds_found}."
         )
 
-    def test_018_cli_timeout(self):
+    def test_018_cli_timeout(self, tmp_path):
         """
         Make sure that the --timeout option and its associated reporting features work.
 
@@ -632,12 +641,14 @@ class TestCLI:
             "report",
             "--input-caches",
             cache_dir,
+            "--output-dir",
+            str(tmp_path),
         ]
         with patch.object(sys, "argv", testargs):
             turnkeycli()
 
         # Read generated CSV file and make sure the build was killed by the timeout
-        summary_csv_path = report.get_report_name()
+        summary_csv_path = find_report(tmp_path)
         with open(summary_csv_path, "r", encoding="utf8") as summary_csv:
             summary = list(csv.DictReader(summary_csv))
 
@@ -657,7 +668,7 @@ class TestCLI:
             # Edge case where the CSV only contains a key for "error_log"
             assert "timeout" in timeout_summary["error_log"]
 
-    def test_019_cli_report(self):
+    def test_019_cli_report(self, tmp_path):
         # NOTE: this is not a unit test, it relies on other command
         # If this test is failing, make sure the following tests are passing:
         # - test_cli_corpus
@@ -683,12 +694,14 @@ class TestCLI:
             "report",
             "--input-caches",
             cache_dir,
+            "--output-dir",
+            str(tmp_path),
         ]
         with patch.object(sys, "argv", testargs):
             turnkeycli()
 
         # Read generated CSV file
-        summary_csv_path = report.get_report_name()
+        summary_csv_path = find_report(tmp_path)
         with open(summary_csv_path, "r", encoding="utf8") as summary_csv:
             summary = list(csv.DictReader(summary_csv))
 
@@ -716,7 +729,7 @@ class TestCLI:
             f"Wrong author name found {linear_summary['author']}"
         )
         assert linear_summary["class"] == "TwoLayerModel", (
-            f"Wrong class found {linear_summary['model_class']}"
+            f"Wrong class found {linear_summary['class']}"
         )
         assert linear_summary["hash"] == "80b93950", (
             f"Wrong hash found {linear_summary['hash']}"
@@ -851,3 +864,7 @@ class TestCLI:
 
         test_script = selected_build + ".py"
         assert_success_of_builds([test_script], new_cache_dir, check_perf=False)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))
