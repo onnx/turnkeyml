@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from numbers import Number
 
 import numpy as np
+import onnx
 import onnxruntime
 import torch
 from turnkeyml.tools import Tool
@@ -39,14 +40,21 @@ def torchscript_exporter_kwargs() -> dict:
     return {}
 
 
-def _flatten_tensors(values) -> list:
-    """Return the tensors in nested model inputs or outputs, in order."""
+def _flatten_outputs(values) -> list:
+    """
+    Return nested model outputs as tensors, in ONNX graph output order.
+
+    The exporter also turns Python numbers in the outputs (for example
+    `x.shape[0]`) into graph outputs, so they are converted to tensors here.
+    """
     if isinstance(values, torch.Tensor):
         return [values]
+    if isinstance(values, (Number, np.generic)):
+        return [torch.tensor(values)]
     if isinstance(values, dict):
         values = list(values.values())
     if isinstance(values, (list, tuple)):
-        return [tensor for value in values for tensor in _flatten_tensors(value)]
+        return [tensor for value in values for tensor in _flatten_outputs(value)]
     return []
 
 
@@ -65,15 +73,6 @@ class _ModelInputs:
             kwargs=kwargs,
             arg_names=self.arg_names,
         )
-
-    def export_args(self) -> tuple:
-        """Encode keyword arguments as required by the TorchScript exporter."""
-        # The legacy exporter interprets a final dict as keyword arguments.
-        # Append an explicit kwargs dict when the model's final positional
-        # argument is itself a dict so it remains positional.
-        if self.kwargs or (self.args and isinstance(self.args[-1], dict)):
-            return (*self.args, self.kwargs)
-        return self.args
 
     def named_values(self):
         return [*zip(self.arg_names, self.args), *self.kwargs.items()]
@@ -95,13 +94,91 @@ class _ExporterModel(torch.nn.Module):
         return self.model(*args, **kwargs)
 
 
+def _graphs(graph):
+    """Yield a graph and all of its subgraphs (If, Loop and Scan bodies)."""
+    yield graph
+    for node in graph.node:
+        for attribute in node.attribute:
+            if attribute.type == onnx.AttributeProto.GRAPH:
+                yield from _graphs(attribute.g)
+            elif attribute.type == onnx.AttributeProto.GRAPHS:
+                for subgraph in attribute.graphs:
+                    yield from _graphs(subgraph)
+
+
+def _strip_wrapper_scope(onnx_file: str):
+    """
+    Remove the scope that _ExporterModel adds to exported names.
+
+    The wrapper holds the model as its `model` attribute, so the exporter
+    names parameters `model.linear.weight` and nodes `/model/linear/Gemm`.
+    Rename them to `linear.weight` and `/linear/Gemm`, the names a direct
+    export produces and that match the PyTorch state_dict keys. The file is
+    left unchanged if a renamed value would collide with an existing name.
+    """
+
+    def unscoped(name):
+        if name.startswith("model."):
+            return name[len("model.") :]
+        if name.startswith("/model/"):
+            return name[len("/model") :]
+        return name
+
+    # External weight files keep their locations, so they need not be loaded.
+    model = onnx.load(onnx_file, load_external_data=False)
+    graphs = list(_graphs(model.graph))
+
+    value_names = set()
+    for graph in graphs:
+        value_names.update(value.name for value in graph.input)
+        value_names.update(value.name for value in graph.output)
+        value_names.update(value.name for value in graph.value_info)
+        value_names.update(tensor.name for tensor in graph.initializer)
+        for node in graph.node:
+            value_names.update(node.input)
+            value_names.update(node.output)
+    value_names.discard("")
+
+    renames = {name: unscoped(name) for name in value_names if unscoped(name) != name}
+    if not renames:
+        return
+    kept_names = value_names - renames.keys()
+    new_names = set(renames.values())
+    if len(new_names) != len(renames) or new_names & kept_names:
+        return
+
+    for graph in graphs:
+        for value in [*graph.input, *graph.output, *graph.value_info]:
+            value.name = renames.get(value.name, value.name)
+        for tensor in graph.initializer:
+            tensor.name = renames.get(tensor.name, tensor.name)
+        for node in graph.node:
+            node.name = unscoped(node.name)
+            node.input[:] = [renames.get(name, name) for name in node.input]
+            node.output[:] = [renames.get(name, name) for name in node.output]
+
+    onnx.save(model, onnx_file)
+
+
 def _exporter_call(model, model_inputs: _ModelInputs):
     """Return a wrapper and args that bypass legacy keyword normalization."""
     # ScriptModules already have a fixed scripted call schema. Wrapping one in
     # an eager nn.Module makes the legacy exporter try to trace the scripted
     # child as part of a new active trace, which PyTorch does not support.
     if isinstance(model, torch.jit.ScriptModule):
-        return model, model_inputs.export_args()
+        # The legacy exporter does not apply keyword handling to ScriptModules:
+        # it feeds every argument, including a final dict, to the scripted
+        # graph positionally. Keyword-only arguments and a final dict argument
+        # therefore cannot be exported, so fail with a clear message.
+        if model_inputs.kwargs or (
+            model_inputs.args and isinstance(model_inputs.args[-1], dict)
+        ):
+            raise exp.ToolError(
+                "The TorchScript ONNX exporter cannot export a scripted model "
+                "whose forward takes keyword-only arguments or a dict as its "
+                "last argument. Export the eager (non-scripted) model instead."
+            )
+        return model, model_inputs.args
 
     values = (*model_inputs.args, *model_inputs.kwargs.values())
     # The final empty dict is consumed as the legacy exporter's kwargs marker.
@@ -291,11 +368,12 @@ def _to_numpy(value):
 
 def _outputs_match(actual: list, expected: list, rtol: float, atol: float) -> bool:
     if len(actual) != len(expected):
-        print(
+        # The outputs cannot be paired, so no numerical comparison is possible.
+        # Raising makes verify-exporter report the export as unverified.
+        raise ValueError(
             f"The ONNX model has {len(actual)} outputs, "
             f"but the PyTorch model has {len(expected)}"
         )
-        return False
 
     for actual_output, expected_output in zip(actual, expected):
         expected_array = expected_output.detach().cpu().numpy()
@@ -345,7 +423,7 @@ def _export_matches_pytorch(
     try:
         model.eval()
         with torch.no_grad():
-            expected = _flatten_tensors(
+            expected = _flatten_outputs(
                 model(*reference_inputs.args, **reference_inputs.kwargs)
             )
 
@@ -463,6 +541,8 @@ class ExportPytorchModel(Tool):
             verbose=False,
             **torchscript_exporter_kwargs(),
         )
+        if isinstance(exporter_model, _ExporterModel):
+            _strip_wrapper_scope(output_path)
 
         # Save output names to ensure we are preserving the order of the outputs
         state.expected_output_names = onnx_helpers.get_output_names(output_path)

@@ -167,13 +167,13 @@ def get_shapes_and_dtypes(inputs: dict):
     shapes = {}
     dtypes = {}
 
-    def record(key, value):
+    def record(key, value, nested=False):
         if isinstance(value, dict):
             for child_key, child in value.items():
-                record(f"{key}[{child_key}]", child)
+                record(f"{key}[{child_key}]", child, nested=True)
         elif isinstance(value, (list, tuple)):
             for index, child in enumerate(value):
-                record(f"{key}[{index}]", child)
+                record(f"{key}[{index}]", child, nested=True)
         elif torch.is_tensor(value):
             array = value.detach().cpu().numpy()
             shapes[key] = array.shape
@@ -184,7 +184,15 @@ def get_shapes_and_dtypes(inputs: dict):
         elif isinstance(value, (bool, int, float)):
             shapes[key] = (1,)
             dtypes[key] = type(value).__name__
-        elif value is not None:
+        elif value is None:
+            pass
+        elif nested:
+            # Containers may hold values such as label strings. Describe them
+            # the way NumPy does instead of rejecting the whole invocation.
+            array = np.array(value)
+            shapes[key] = array.shape
+            dtypes[key] = array.dtype.name
+        else:
             raise exp.Error(
                 "One of the provided inputs contains the unsupported "
                 f' type {type(value)} at key "{key}".'

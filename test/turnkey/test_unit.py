@@ -4,14 +4,17 @@ Miscellaneous unit tests
 
 import os
 import sys
+from typing import Dict
 from unittest.mock import patch
 
 import numpy as np
+import onnx
 import pytest
 import torch
 
 import turnkeyml.common.filesystem as filesystem
 import turnkeyml.common.build as build
+import turnkeyml.common.exceptions as exceptions
 import turnkeyml.common.onnx_helpers as onnx_helpers
 import turnkeyml.common.tensor_helpers as tensor_helpers
 from turnkeyml.cli.parser_helpers import decode_args, encode_args
@@ -251,7 +254,8 @@ class TestExportVerification:
             model, {"batch": {"x": torch.tensor([1.0, 2.0])}}
         )
 
-        assert model_inputs.export_args()[-1] == {}
+        _, exporter_args = _exporter_call(model, model_inputs)
+        assert exporter_args[-1] == {}
         assert export_matches(model, model_inputs)
 
     def test_discovery_preserves_single_list_as_one_variadic_argument(self):
@@ -362,15 +366,167 @@ class TestExportVerification:
     @pytest.mark.parametrize(
         "actual",
         [
-            [np.ones(3, dtype=np.float32), np.ones(1, dtype=np.float32)],
             [np.array(1.0, dtype=np.float32)],
             [np.ones(3, dtype=np.float64)],
         ],
-        ids=["count", "shape", "dtype"],
+        ids=["shape", "dtype"],
     )
     def test_output_contract_mismatches_are_invalid(self, actual):
         expected = [torch.ones(3, dtype=torch.float32)]
         assert not _outputs_match(actual, expected, rtol=RTOL, atol=ATOL)
+
+    def test_output_count_mismatch_is_unverified(self):
+        # Unpaired outputs allow no numerical comparison, so verification
+        # raises (reported as "unverified") instead of returning "invalid".
+        expected = [torch.ones(3, dtype=torch.float32)]
+        actual = [np.ones(3, dtype=np.float32), np.ones(1, dtype=np.float32)]
+        with pytest.raises(ValueError, match="2 outputs"):
+            _outputs_match(actual, expected, rtol=RTOL, atol=ATOL)
+
+    def test_python_number_outputs_are_verified(self):
+        class ShapeAndValueModel(torch.nn.Module):
+            def forward(self, x):
+                return x.shape[0], x * 2
+
+        model = ShapeAndValueModel()
+        model_inputs = _prepare_model_inputs(model, {"x": torch.ones(3)})
+        assert export_matches(model, model_inputs)
+
+        state = RecordingState(model, {"x": torch.ones(3)})
+        VerifyOnnxExporter().run(state)
+        assert state.stats[filesystem.Keys.TORCH_ONNX_EXPORT_VALIDITY] == "valid"
+
+    def test_discovery_keeps_extra_keywords_at_top_level(self):
+        class ExtraKeywordModel(torch.nn.Module):
+            def forward(self, x, **kw):
+                return x + kw.get("a", 0)
+
+        model = ExtraKeywordModel()
+        t = torch.tensor([1.0])
+        inputs = _bind_model_inputs(model, (t,), {"a": t})
+
+        # Tools such as the torch runtime call model(**state.inputs).
+        assert list(inputs) == ["x", "a"]
+        torch.testing.assert_close(model(**inputs), torch.tensor([2.0]))
+        model_inputs = _prepare_model_inputs(model, inputs)
+        assert list(model_inputs.kwargs) == ["a"]
+        assert export_matches(model, model_inputs)
+
+    def test_discovery_nests_extra_keyword_named_like_var_keyword(self):
+        class ExtraKeywordModel(torch.nn.Module):
+            def forward(self, x, **kw):
+                return x + kw["kw"]
+
+        model = ExtraKeywordModel()
+        t = torch.tensor([1.0])
+        inputs = _bind_model_inputs(model, (t,), {"kw": t})
+
+        assert list(inputs) == ["x", "kw"]
+        assert list(inputs["kw"]) == ["kw"]
+        model_inputs = _prepare_model_inputs(model, inputs)
+        assert list(model_inputs.kwargs) == ["kw"]
+        torch.testing.assert_close(
+            model(*model_inputs.args, **model_inputs.kwargs), torch.tensor([2.0])
+        )
+
+    @pytest.mark.parametrize("compile_model", [torch.jit.trace, torch.jit.script])
+    def test_discovery_binds_scriptmodule_inputs_by_schema(self, compile_model):
+        class DifferenceModel(torch.nn.Module):
+            def forward(self, x, y):
+                return x - y
+
+        x = torch.tensor([3.0])
+        y = torch.tensor([1.0])
+        if compile_model is torch.jit.trace:
+            model = torch.jit.trace(DifferenceModel(), (x, y))
+        else:
+            model = torch.jit.script(DifferenceModel())
+
+        keyword_inputs = _bind_model_inputs(model, (), {"x": x, "y": y})
+        mixed_inputs = _bind_model_inputs(model, (x,), {"y": y})
+        assert list(keyword_inputs) == ["x", "y"]
+        assert list(mixed_inputs) == ["x", "y"]
+        torch.testing.assert_close(model(**mixed_inputs), torch.tensor([2.0]))
+        assert export_matches(model, _prepare_model_inputs(model, mixed_inputs))
+
+    def test_input_shapes_accept_non_numeric_container_values(self):
+        shapes, dtypes = build.get_shapes_and_dtypes(
+            {"x": torch.ones(2), "labels": ["cat", "dog"]}
+        )
+        assert shapes["x"] == (2,)
+        assert shapes["labels[0]"] == ()
+        assert dtypes["labels[1]"].startswith("str")
+
+        with pytest.raises(exceptions.Error, match="unsupported"):
+            build.get_shapes_and_dtypes({"label": "cat"})
+
+    def test_scriptmodule_keyword_only_and_dict_inputs_are_rejected(self):
+        class KeywordOnlyModel(torch.nn.Module):
+            def forward(self, x, *, y):
+                return x + y
+
+        class DictModel(torch.nn.Module):
+            def forward(self, x, d: Dict[str, torch.Tensor]):
+                return x + d["y"]
+
+        x = torch.tensor([1.0])
+        keyword_only = torch.jit.script(KeywordOnlyModel())
+        dict_model = torch.jit.script(DictModel())
+        cases = [
+            (keyword_only, {"x": x, "y": x}),
+            (dict_model, {"x": x, "d": {"y": x}}),
+        ]
+        for model, inputs in cases:
+            model_inputs = _prepare_model_inputs(model, inputs)
+            with pytest.raises(exceptions.ToolError, match="eager"):
+                _exporter_call(model, model_inputs)
+
+            state = RecordingState(model, inputs)
+            VerifyOnnxExporter().run(state)
+            assert (
+                state.stats[filesystem.Keys.TORCH_ONNX_EXPORT_VALIDITY] == "unverified"
+            )
+
+    @pytest.mark.parametrize("opset", [8, build.DEFAULT_ONNX_OPSET])
+    def test_export_names_match_the_state_dict(self, tmp_path, opset):
+        class Inner(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(4, 4)
+
+            def forward(self, x):
+                return self.linear(x)
+
+        class Outer(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                # A child named "model" must keep its own name.
+                self.model = Inner()
+                self.head = torch.nn.Linear(4, 2)
+
+            def forward(self, x):
+                return self.head(self.model(x))
+
+        model = Outer()
+        state = RecordingState(
+            model,
+            {"x": torch.ones(1, 4)},
+            cache_dir=str(tmp_path),
+            build_name=f"state-dict-names-{opset}",
+        )
+        ExportPytorchModel().run(state, opset=opset)
+
+        onnx_model = onnx.load(state.results)
+        initializers = {tensor.name for tensor in onnx_model.graph.initializer}
+        assert set(model.state_dict()) <= initializers
+        assert not any(
+            node.name.startswith("/model/model/") for node in onnx_model.graph.node
+        )
+        assert any(
+            node.name.startswith("/model/linear/") for node in onnx_model.graph.node
+        )
+        assert onnx_helpers.get_input_names(onnx_model) == ["x"]
+        onnx.checker.check_model(onnx_model)
 
     def test_verification_uses_export_command_opset(self):
         class Model(torch.nn.Module):

@@ -2,6 +2,7 @@ import argparse
 import os
 import inspect
 from typing import Optional, List
+import torch
 from turnkeyml.tools import FirstTool
 import turnkeyml.common.build as build
 import turnkeyml.common.exceptions as exp
@@ -18,14 +19,58 @@ from turnkeyml.state import State
 default_max_depth = 0
 
 
-def _bind_model_inputs(model, args: tuple, kwargs: dict) -> dict:
-    """Copy an invocation into the signature-bound representation used by tools."""
-    signature = inspect.signature(model.forward)
-    bound_arguments = signature.bind(*args, **kwargs).arguments
-    inputs = dict(bound_arguments)
+def _bind_scripted_inputs(model, args: tuple, kwargs: dict) -> dict:
+    """Name the positional arguments of a ScriptModule call by its schema."""
+    # inspect.signature() cannot read traced or scripted forward methods, but
+    # their schema lists the argument names in call order.
+    schema_names = [
+        argument.name
+        for argument in model.forward.schema.arguments
+        if argument.name != "self"
+    ]
+    if len(args) > len(schema_names):
+        raise exp.ToolError(
+            f"The scripted model was called with {len(args)} positional arguments, "
+            f"but its forward schema only has {schema_names}"
+        )
+    inputs = dict(zip(schema_names, args))
+    inputs.update(kwargs)
+    return inputs
 
-    # BoundArguments represents *args as a tuple and **kwargs as a nested dict,
-    # preserving both variadic boundaries and otherwise-colliding names.
+
+def _bind_model_inputs(model, args: tuple, kwargs: dict) -> dict:
+    """
+    Copy an invocation into the keyword representation used by tools.
+
+    Parameters are keyed by name, so that `model(**inputs)` reproduces the
+    invocation. A *args parameter maps to a tuple, preserving its boundary.
+    Extra keywords that a **kwargs parameter collects stay top-level keys,
+    unless one of them shares a name with a parameter of forward (for example
+    `forward(self, x, /, **extras)` called with `x=...`). Only then they are
+    kept as a nested dict under the **kwargs parameter's name.
+    """
+    if isinstance(model, torch.jit.ScriptModule):
+        return tensor_helpers.deepcopy_inputs(
+            _bind_scripted_inputs(model, args, kwargs)
+        )
+
+    signature = inspect.signature(model.forward)
+    inputs = dict(signature.bind(*args, **kwargs).arguments)
+
+    var_keyword = next(
+        (
+            parameter.name
+            for parameter in signature.parameters.values()
+            if parameter.kind == inspect.Parameter.VAR_KEYWORD
+        ),
+        None,
+    )
+    if var_keyword in inputs:
+        extras = inputs[var_keyword]
+        if not any(name in signature.parameters for name in extras):
+            del inputs[var_keyword]
+            inputs.update(extras)
+
     return tensor_helpers.deepcopy_inputs(inputs)
 
 
