@@ -166,28 +166,18 @@ def get_shapes_and_dtypes(inputs: dict):
     """
     shapes = {}
     dtypes = {}
-    for key in sorted(inputs):
-        value = inputs[key]
-        if isinstance(
-            value,
-            (list, tuple),
-        ):
-            for v, i in zip(value, range(len(value))):
-                if isinstance(v, (list, tuple)):
-                    # Handle nested lists/tuples, for example past_key_values
-                    # in an LLM that has KV-caching enabled
-                    for v2, i2 in zip(v, range(len(v))):
-                        subsubkey = f"{key}[{i}][{i2}]"
-                        shapes[subsubkey] = np.array(v2).shape
-                        dtypes[subsubkey] = np.array(v2).dtype.name
-                else:
-                    # Handle single list/tuple
-                    subkey = f"{key}[{i}]"
-                    shapes[subkey] = np.array(v).shape
-                    dtypes[subkey] = np.array(v).dtype.name
+
+    def record(key, value, nested=False):
+        if isinstance(value, dict):
+            for child_key, child in value.items():
+                record(f"{key}[{child_key}]", child, nested=True)
+        elif isinstance(value, (list, tuple)):
+            for index, child in enumerate(value):
+                record(f"{key}[{index}]", child, nested=True)
         elif torch.is_tensor(value):
-            shapes[key] = np.array(value.detach()).shape
-            dtypes[key] = np.array(value.detach()).dtype.name
+            array = value.detach().cpu().numpy()
+            shapes[key] = array.shape
+            dtypes[key] = array.dtype.name
         elif isinstance(value, np.ndarray):
             shapes[key] = value.shape
             dtypes[key] = value.dtype.name
@@ -196,11 +186,20 @@ def get_shapes_and_dtypes(inputs: dict):
             dtypes[key] = type(value).__name__
         elif value is None:
             pass
+        elif nested:
+            # Containers may hold values such as label strings. Describe them
+            # the way NumPy does instead of rejecting the whole invocation.
+            array = np.array(value)
+            shapes[key] = array.shape
+            dtypes[key] = array.dtype.name
         else:
             raise exp.Error(
                 "One of the provided inputs contains the unsupported "
                 f' type {type(value)} at key "{key}".'
             )
+
+    for key in sorted(inputs):
+        record(key, inputs[key])
 
     return shapes, dtypes
 

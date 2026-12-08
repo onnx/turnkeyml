@@ -10,6 +10,35 @@ import turnkeyml.common.exceptions as exp
 import turnkeyml.common.build as build
 
 
+def deepcopy_inputs(value):
+    """Copy model inputs while preserving tensor identities and storage aliases."""
+    tensor_memo = {}
+    visited = set()
+
+    def collect_tensors(item):
+        item_id = id(item)
+        if item_id in visited:
+            return
+        visited.add(item_id)
+
+        if torch.is_tensor(item):
+            # Detaching first makes non-leaf tensors safe for deepcopy. Distinct
+            # views remain backed by the same storage, and repeated tensors use
+            # the same detached object through deepcopy's memo.
+            tensor_memo[item_id] = item.detach()
+        elif isinstance(item, dict):
+            for key, child in item.items():
+                collect_tensors(key)
+                collect_tensors(child)
+        elif isinstance(item, (list, tuple, set)):
+            for child in item:
+                collect_tensors(child)
+
+    collect_tensors(value)
+    detached = copy.deepcopy(value, tensor_memo)
+    return copy.deepcopy(detached)
+
+
 # Checks whether a given input has the expected shape
 def check_shapes_and_dtypes(
     inputs, expected_shapes, expected_dtypes, expect_downcast=False, raise_error=True
@@ -47,7 +76,7 @@ def check_shapes_and_dtypes(
 def save_inputs(inputs, inputs_file, input_dtypes=None, downcast=True):
 
     # Detach and downcast inputs
-    inputs_converted = copy.deepcopy(inputs)
+    inputs_converted = deepcopy_inputs(inputs)
     for i in range(len(inputs_converted)):
         inputs_converted[i] = {
             k: v for k, v in inputs_converted[i].items() if v is not None

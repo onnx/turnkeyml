@@ -1,5 +1,4 @@
 import argparse
-import copy
 import os
 import inspect
 from typing import Optional, List
@@ -8,6 +7,7 @@ from turnkeyml.tools import FirstTool
 import turnkeyml.common.build as build
 import turnkeyml.common.exceptions as exp
 import turnkeyml.common.filesystem as fs
+import turnkeyml.common.tensor_helpers as tensor_helpers
 from turnkeyml.tools.discovery.script import (
     evaluate_script,
     TracerArgs,
@@ -17,6 +17,61 @@ from turnkeyml.state import State
 
 
 default_max_depth = 0
+
+
+def _bind_scripted_inputs(model, args: tuple, kwargs: dict) -> dict:
+    """Name the positional arguments of a ScriptModule call by its schema."""
+    # inspect.signature() cannot read traced or scripted forward methods, but
+    # their schema lists the argument names in call order.
+    schema_names = [
+        argument.name
+        for argument in model.forward.schema.arguments
+        if argument.name != "self"
+    ]
+    if len(args) > len(schema_names):
+        raise exp.ToolError(
+            f"The scripted model was called with {len(args)} positional arguments, "
+            f"but its forward schema only has {schema_names}"
+        )
+    inputs = dict(zip(schema_names, args))
+    inputs.update(kwargs)
+    return inputs
+
+
+def _bind_model_inputs(model, args: tuple, kwargs: dict) -> dict:
+    """
+    Copy an invocation into the keyword representation used by tools.
+
+    Parameters are keyed by name, so that `model(**inputs)` reproduces the
+    invocation. A *args parameter maps to a tuple, preserving its boundary.
+    Extra keywords that a **kwargs parameter collects stay top-level keys,
+    unless one of them shares a name with a parameter of forward (for example
+    `forward(self, x, /, **extras)` called with `x=...`). Only then they are
+    kept as a nested dict under the **kwargs parameter's name.
+    """
+    if isinstance(model, torch.jit.ScriptModule):
+        return tensor_helpers.deepcopy_inputs(
+            _bind_scripted_inputs(model, args, kwargs)
+        )
+
+    signature = inspect.signature(model.forward)
+    inputs = dict(signature.bind(*args, **kwargs).arguments)
+
+    var_keyword = next(
+        (
+            parameter.name
+            for parameter in signature.parameters.values()
+            if parameter.kind == inspect.Parameter.VAR_KEYWORD
+        ),
+        None,
+    )
+    if var_keyword in inputs:
+        extras = inputs[var_keyword]
+        if not any(name in signature.parameters for name in extras):
+            del inputs[var_keyword]
+            inputs.update(extras)
+
+    return tensor_helpers.deepcopy_inputs(inputs)
 
 
 class Discover(FirstTool):
@@ -221,24 +276,11 @@ class Discover(FirstTool):
             type(model_selected.model).__name__,
         )
 
-        # Organize the inputs to python model instances
+        # Organize the inputs to python model instances. Signature binding
+        # preserves variadic argument boundaries that parameter-name indexing
+        # cannot represent.
         args, kwargs = state.invocation_info.inputs
-        inputs = {}
-        for k in kwargs.keys():
-            if torch.is_tensor(kwargs[k]):
-                inputs[k] = torch.tensor(kwargs[k].detach().numpy())
-            else:
-                inputs[k] = copy.deepcopy(kwargs[k])
-
-        # Convert all positional arguments into keyword arguments
-        if args != ():
-            forward_function = model_info.model.forward
-            all_args = list(inspect.signature(forward_function).parameters.keys())
-            for i in range(len(args)):
-                if torch.is_tensor(args[i]):
-                    inputs[all_args[i]] = torch.tensor(args[i].detach().numpy())
-                else:
-                    inputs[all_args[i]] = args[i]
+        inputs = _bind_model_inputs(model_selected.model, args, kwargs)
 
         # Pass the model and inputs to the next tool
         state.results = model_selected.model
