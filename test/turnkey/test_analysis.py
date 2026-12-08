@@ -190,6 +190,22 @@ def run_analysis(args):
     return models_executed, 0, models_built
 
 
+def run_turnkey_discover(cmd: list[str], build_name: str):
+    """
+    Run a `turnkey ... discover` command whose input script defines no model.
+
+    Discover exits non-zero for such scripts ("No models discovered") even
+    when the script ran, so the exit code is not asserted. The discover log
+    is what the tests check; if it is missing, fail with the command output.
+    """
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    log_path = os.path.join(output_dir(cache_dir, build_name), "log_discover.txt")
+    assert os.path.isfile(log_path), (
+        f"turnkey exited with code {result.returncode} without writing "
+        f"{log_path}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    )
+
+
 def check_discover_log(build_name: str, expected_content: str):
     log_path = os.path.join(output_dir(cache_dir, build_name), "log_discover.txt")
     with open(log_path, "r", encoding="utf-8") as log_file:
@@ -296,7 +312,7 @@ class TestAnalysis:
             "--script-args",
             f"--num_channels {num_channels + 1}",
         ]
-        subprocess.run(cmd, check=True)
+        run_turnkey_discover(cmd, "turnkey_parser")
         expected_output = str([height, width, num_channels + 1])
         check_discover_log("turnkey_parser", expected_output)
 
@@ -312,16 +328,7 @@ class TestAnalysis:
             "--invalid_arg 123",
         ]
 
-        # turnkey records the script's argparse failure in the discover log, so
-        # the exit code is not asserted. If no log was written, report why.
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        log_path = os.path.join(
-            output_dir(cache_dir, "turnkey_parser"), "log_discover.txt"
-        )
-        assert os.path.isfile(log_path), (
-            f"turnkey exited with code {result.returncode} without writing "
-            f"{log_path}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
-        )
+        run_turnkey_discover(cmd, "turnkey_parser")
         check_discover_log("turnkey_parser", "error: unrecognized argument")
 
     def test_09_pipeline(self):
