@@ -63,7 +63,7 @@ package-data = { turnkeyml_models = ["requirements.txt", "readme.md"] }
 version = { attr = "turnkeyml.version.__version__" }
 
 [tool.pytest.ini_options]
-testpaths = ["test/turnkey", "plugins/devices/test"]
+testpaths = ["test", "plugins/devices/test"]
 
 [tool.ruff]
 target-version = "py311"

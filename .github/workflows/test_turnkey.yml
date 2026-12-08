@@ -49,7 +49,7 @@ jobs:
         shell: bash -el {0}
         run: |
           # Unit tests
-          python -m pytest -q test/turnkey/test_unit.py
+          python -m pytest -q test/turnkey/test_unit.py test/test_release_version.py
 
           # turnkey examples
           # Note: we clear the default cache location prior to each block of example runs
