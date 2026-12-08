@@ -45,11 +45,11 @@ jobs:
         run: |
           ruff check src/turnkeyml examples/turnkey
           ruff format --check src/turnkeyml examples/turnkey
-      - name: Test with unittest
+      - name: Test with pytest
         shell: bash -el {0}
         run: |
           # Unit tests
-          python test/turnkey/unit.py
+          python -m pytest -q test/turnkey/test_unit.py test/test_release_version.py
 
           # turnkey examples
           # Note: we clear the default cache location prior to each block of example runs
@@ -69,9 +69,7 @@ jobs:
           turnkey -i examples/turnkey/cli/onnx/hello_world.onnx load-onnx benchmark
 
           # E2E tests
-          cd test/turnkey
-          python cli.py
-          python analysis.py
+          python -m pytest -q test/turnkey/test_cli.py test/turnkey/test_analysis.py
       - name: Test example plugins
         shell: bash -el {0}
         run: |

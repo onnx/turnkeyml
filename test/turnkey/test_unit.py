@@ -2,15 +2,17 @@
 Miscellaneous unit tests
 """
 
-import unittest
 import os
 import sys
+
+import pytest
+
 import turnkeyml.common.filesystem as filesystem
 import turnkeyml.common.build as build
 from turnkeyml.cli.parser_helpers import decode_args, encode_args
 
 
-class Testing(unittest.TestCase):
+class TestUnit:
     def test_000_models_dir(self):
         """
         Make sure that filesystem.MODELS_DIR points to turnkey_install/models
@@ -25,13 +27,13 @@ class Testing(unittest.TestCase):
         assert "transformers" in models
         assert "readme.md" in models
 
-    def test_001_logger(self):
+    def test_001_logger(self, tmp_path):
         """
         Ensure the logger stores both stdout and stderr and is also fail-safe
         """
 
         # Initialize messages used in the test
-        logfile_path = "unit_log.txt"
+        logfile_path = str(tmp_path / "unit_log.txt")
         inside_stdout_msg = "This stdout should be inside the log file"
         inside_sterr_msg = "This stderr should be inside the log file"
         outside_stdout_msg = "This stdout should be outside the log file"
@@ -54,7 +56,7 @@ class Testing(unittest.TestCase):
         assert outside_stderr_msg not in log_contents
 
         # Perform test with exceptions inside the logger
-        with self.assertRaises(ValueError):
+        with pytest.raises(ValueError):
             with build.Logger("", logfile_path):
                 print(inside_stdout_msg, file=sys.stdout)
                 print(inside_sterr_msg, file=sys.stderr)
@@ -79,10 +81,10 @@ class Testing(unittest.TestCase):
         encoded_value = ["arg1::[value1,value2]", "arg2::value1", "flag_arg"]
         decoded_value = decode_args(encoded_value)
         reencoded_value = encode_args(decoded_value)
-        assert (
-            reencoded_value == encoded_value
-        ), f"input: {encoded_value}, decoded: {decoded_value}, reencoded_value: {reencoded_value}"
+        assert reencoded_value == encoded_value, (
+            f"input: {encoded_value}, decoded: {decoded_value}, reencoded_value: {reencoded_value}"
+        )
 
 
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(pytest.main([__file__]))
