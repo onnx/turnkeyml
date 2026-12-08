@@ -134,22 +134,28 @@ We use semantic versioning, as described in [versioning.md](https://github.com/o
 
 ## PyPI Release Process
 
-TurnkeyML is provided as a package on PyPI, the Python Package Index, as [turnkeyml](https://pypi.org/project/turnkeyml/). The release process for pushing an updated package to PyPI is mostly automated, however (by design), there are a few manual steps.
-1. Create the GitHub environments `pypi` and `testpypi` and configure any required approvals and tag restrictions. Configure [trusted publishing](https://docs.pypi.org/trusted-publishers/adding-a-publisher/) for the `turnkeyml` project on PyPI and TestPyPI. For both, use owner `onnx`, repository `turnkeyml`, and workflow `release.yml`; use environment `pypi` for PyPI and `testpypi` for TestPyPI. An `RC*` tag publishes to TestPyPI, and a `v*` tag publishes to PyPI.
-1. Make sure the version number in [version.py](https://github.com/onnx/turnkeyml/blob/main/src/turnkeyml/version.py) has a higher value than the current [PyPI package](https://pypi.org/project/turnkeyml/).
-    - Note: if you don't take care of this, PyPI will reject the updated package and you will need to start over from Step 1 of this guide.
-    - If you are unsure what to set the version number to, consult [versioning.md](https://github.com/onnx/turnkeyml/blob/main/docs/versioning.md).
-1. Make sure all of the changes you want to release have been merged to `main`.
-1. Go to the [TurnkeyML GitHub front page](https://github.com/onnx/turnkeyml) and click "Releases" in the side bar.
-1. At the top of the page, click "Draft a new release".
-1. Click "Choose a tag" (near the top of the page) and write `v` (lowercase), followed by the contents of the string in [version.py](https://github.com/onnx/turnkeyml/blob/main/src/turnkeyml/version.py).
-  - For example, if `version.py` contains `__version__ = "4.0.5"`, the string is `4.0.5` and you should write `v4.0.5` into the text box.
-1. Click the "+Create new tag:... on publish" button that appears under the next box.
-1. Click "Generate release notes" (near the top of the page). Modify as necessary. Make sure to give credit where credit is due!
-1. Click "Publish release" (green button near the bottom of the page). This will start the release automations, in the form of a [Publish Distributions to PyPI Action](https://github.com/onnx/turnkeyml/actions/workflows/release.yml).
-  - Note: if you forgot the "v" in the "Choose a tag" step, this Action will not run.
-1. Wait for the Action launched by the prior step to complete. Go to [the turnkeyml PyPI page](https://pypi.org/project/turnkeyml/) and spam refresh. You should see the version number update.
-  - Note: `pip install turnkeyml` may not find the new update for a few more minutes.
+TurnkeyML releases from reviewed and tested commits on `main`; no separate release
+branch is required. Each candidate and final release has a distinct package version
+and immutable matching tag.
+
+1. Configure the GitHub environments `pypi` and `testpypi` with required approvals
+   and tag restrictions allowing `v*`. Configure [trusted publishing](https://docs.pypi.org/trusted-publishers/adding-a-publisher/)
+   for owner `onnx`, repository `turnkeyml`, workflow `release.yml`, and the matching
+   environment. Update any existing `RC*` tag restriction to allow `v*` candidates.
+2. Merge the changes for the release and a version update to `X.Y.Zrc1` in
+   [version.py](https://github.com/onnx/turnkeyml/blob/main/src/turnkeyml/version.py)
+   into `main`. Once CI passes, create `vX.Y.Zrc1` at that commit. The release
+   workflow checks the tag against the package version, tests the distribution,
+   and publishes the tested candidate to TestPyPI after any environment approval.
+3. Validate the candidate. Merge fixes to `main` and use `X.Y.Zrc2` and
+   `vX.Y.Zrc2` for the next candidate. Changes merged between candidates will be
+   included in the next candidate.
+4. Merge the final version `X.Y.Z` into `main`, confirm CI, and create `vX.Y.Z`
+   at that commit. The workflow tests and publishes the final distribution to
+   [PyPI](https://pypi.org/project/turnkeyml/) after any environment approval.
+5. Publish the GitHub release notes and verify the installed package. PyPI does
+   not allow a published version to be overwritten; use a new version for fixes
+   and never move a published tag. See [versioning.md](https://github.com/onnx/turnkeyml/blob/main/docs/versioning.md).
 
 ## Public APIs
 
