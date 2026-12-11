@@ -25,7 +25,15 @@ plugins_supported = dist.metadata.get_all("Provides-Extra")
 dist_requirements = dist.metadata.get_all("Requires-Dist")
 plugin_requirements = {plugin_name: [] for plugin_name in plugins_supported}
 
-if os.getenv("TURNKEY_PLUGIN_HELP") == "True":
+for req in dist_requirements:
+    req_split = req.split("; extra == ")
+    if len(req_split) > 1:
+        plugin_name = req_split[1].replace('"', "")
+        plugin_name = plugin_name.replace("'", "")
+        plugin_requirements[plugin_name].append(req_split[0])
+
+
+def _print_plugin_help():
     print(
         "Plugins supported by this package, when their requirements are installed:",
         plugins_supported,
@@ -34,17 +42,11 @@ if os.getenv("TURNKEY_PLUGIN_HELP") == "True":
         "Package requirements, including a mapping of requirements to plugins (extras):",
         dist_requirements,
     )
+    print("Requirements for each plugin:", plugin_requirements)
 
-
-for req in dist_requirements:
-    req_split = req.split("; extra == ")
-    if len(req_split) > 1:
-        plugin_name = req_split[1].replace('"', "")
-        plugin_name = plugin_name.replace("'", "")
-        plugin_requirements[plugin_name].append(req_split[0])
 
 if os.getenv("TURNKEY_PLUGIN_HELP") == "True":
-    print("Requirements for each plugin:", plugin_requirements)
+    _print_plugin_help()
 
 
 def plugin_installed(plugin_name, plugin_reqs) -> bool:

@@ -101,18 +101,18 @@ class TensorRT(BaseRT):
         self.stats.save_stat("gpu_driver_version", gpu_driver_version)
         power_thread.start()
 
-        run(
-            output_dir=output_dir,
-            onnx_file=onnx_file,
-            outputs_file=outputs_file,
-            errors_file=self.logfile_path,
-            iterations=self.iterations,
-            start_event=start_event,
-            stop_event=stop_event,
-        )
-
-        # Wait for power measurement to finish
-        power_thread.join()
+        try:
+            run(
+                output_dir=output_dir,
+                onnx_file=onnx_file,
+                outputs_file=outputs_file,
+                errors_file=self.logfile_path,
+                iterations=self.iterations,
+                start_event=start_event,
+                stop_event=stop_event,
+            )
+        finally:
+            power_thread.join()
 
         # Calculate the average power consumption, average utilization, and peak power consumption
         average_power, average_utilization = average_power_and_utilization(
