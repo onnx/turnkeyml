@@ -7,10 +7,7 @@ on:
   push:
     branches: ["main"]
     paths:
-    - plugins/devices/src/turnkeyml_plugin_devices/common/**
-    - plugins/devices/src/turnkeyml_plugin_devices/onnxrt/**
-    - plugins/devices/src/turnkeyml_plugin_devices/torchrt/**
-    - plugins/devices/src/turnkeyml_plugin_devices/tensorrt/**
+    - plugins/devices/src/**
     - plugins/devices/setup.py
     - plugins/devices/test/**
     - src/turnkeyml/**
@@ -19,10 +16,7 @@ on:
   pull_request:
     branches: ["main"]
     paths:
-    - plugins/devices/src/turnkeyml_plugin_devices/common/**
-    - plugins/devices/src/turnkeyml_plugin_devices/onnxrt/**
-    - plugins/devices/src/turnkeyml_plugin_devices/torchrt/**
-    - plugins/devices/src/turnkeyml_plugin_devices/tensorrt/**
+    - plugins/devices/src/**
     - plugins/devices/setup.py
     - plugins/devices/test/**
     - src/turnkeyml/**
