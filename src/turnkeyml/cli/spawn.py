@@ -49,7 +49,8 @@ class WatchdogTimer(Thread):
             with self.blocked:
                 if self.deadline <= self.timer() and not self.cancelled.is_set():
                     self.timeout_reached = True
-                    return self.kill_process_tree()
+                    self.kill_process_tree()
+                    return
 
     def restart(self):
         self.deadline = self.timer() + self.timeout
@@ -312,11 +313,9 @@ def run_turnkey(
                 # If the subprocess was killed, raise an exception that provides more
                 # detail about why it was killed
                 if watchdog.timeout_reached:
-                    evaluation_status = build.FunctionStatus.TIMEOUT
                     raise subprocess.TimeoutExpired(p.args, timeout)
 
                 if p.returncode != 0:
-                    evaluation_status = build.FunctionStatus.KILLED
                     raise subprocess.CalledProcessError(p.returncode, p.args)
 
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:

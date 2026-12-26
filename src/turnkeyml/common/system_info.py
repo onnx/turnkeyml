@@ -164,16 +164,12 @@ class WindowsSystemInfo(SystemInfo):
                 ],
                 stderr=subprocess.STDOUT,
             ).decode()
-            lines = out.splitlines()
-            modes = [line.split()[-1] for line in lines if "Mode" in line]
-            if len(modes) > 0:
-                return modes[0]
-        except FileNotFoundError:
-            # xrt-smi not present
-            pass
-        except subprocess.CalledProcessError:
-            pass
-        return "NPU power mode not found."
+        except (FileNotFoundError, subprocess.CalledProcessError):
+            return "NPU power mode not found."
+        return next(
+            (line.split()[-1] for line in out.splitlines() if "Mode" in line),
+            "NPU power mode not found.",
+        )
 
     @staticmethod
     def get_windows_power_setting() -> str:
@@ -276,7 +272,8 @@ class LinuxSystemInfo(SystemInfo):
             cpu_info = subprocess.check_output("lscpu", shell=True).decode()
             for line in cpu_info.split("\n"):
                 if "Model name:" in line:
-                    return line.split(":")[1].strip()
+                    return line.split(":", 1)[1].strip()
+            return "Processor name not found."
         except Exception as e:  # pylint: disable=broad-except
             return f"ERROR - {e}"
 

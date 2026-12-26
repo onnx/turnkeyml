@@ -56,11 +56,14 @@ class TestUnit:
         assert outside_stderr_msg not in log_contents
 
         # Perform test with exceptions inside the logger
-        with pytest.raises(ValueError):
+        def log_and_raise():
             with build.Logger("", logfile_path):
                 print(inside_stdout_msg, file=sys.stdout)
                 print(inside_sterr_msg, file=sys.stderr)
                 raise ValueError(traceback_error_msg)
+
+        exc_info = pytest.raises(ValueError, log_and_raise)
+        assert str(exc_info.value) == traceback_error_msg
         print(outside_stdout_msg, file=sys.stdout)
         print(outside_stderr_msg, file=sys.stderr)
 

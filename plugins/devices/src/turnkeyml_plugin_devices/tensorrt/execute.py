@@ -9,6 +9,7 @@ import logging
 import json
 import time
 import threading
+from uuid import uuid4
 
 # Set a 15 minutes timeout for all docker commands
 TIMEOUT = 900
@@ -29,65 +30,63 @@ def run(
     # https://catalog.ngc.nvidia.com/orgs/nvidia/containers/tensorrt/tags
     # TurnkeyML maintainers to keep this up to date with the latest version of release container
     latest_trt_docker = f"nvcr.io/nvidia/tensorrt:{TRT_VERSION}"
-    docker_name = f"tensorrt{TRT_VERSION}"
+    docker_name = f"tensorrt-{uuid4().hex}"
+    run_command = [
+        "docker",
+        "run",
+        "--name",
+        docker_name,
+        "--gpus",
+        "all",
+        "-v",
+        f"{output_dir}:/app",
+        "-itd",
+        "--rm",
+        latest_trt_docker,
+    ]
+    exec_command = [
+        "docker",
+        "exec",
+        docker_name,
+        "trtexec",
+        f"--onnx={onnx_file}",
+        "--fp16",
+        f"--iterations={iterations}",
+    ]
 
-    # docker run args:
-    # "--gpus all" - use all gpus available
-    # "-v <path>" -  mount the home dir to access the model inside the docker
-    # "-itd" - start the docker in interactive mode in the background
-    # "--rm" - remove the container automatically upon stopping
-    docker_run_args = f"--gpus all -v {output_dir}:/app  -itd --rm"
-
-    # docker exec args:
-    # "--onnx=<path>" - path to the onnx model in the mounted file
-    # "--fp16" - enable execution in fp16 mode on tensorrt
-    # "--iterations=<int>" - number of iterations to run on tensorrt
-    docker_exec_args = f"trtexec --onnx={onnx_file} --fp16 --iterations={iterations}"
-
-    run_command = (
-        f"docker run --name {docker_name} {docker_run_args} {latest_trt_docker}"
-    )
-    exec_command = f"docker exec {docker_name} {docker_exec_args}"
-    stop_command = f"docker stop {docker_name}"
-
-    # Run TensorRT docker in interactive model
-    run_docker = subprocess.Popen(run_command.split(), stdout=subprocess.PIPE)
     try:
-        run_docker.communicate(timeout=TIMEOUT)
-    except subprocess.TimeoutExpired:
-        logging.error(f"{run_command} timed out!")
-    except subprocess.CalledProcessError as e:
-        logging.error(f"{run_command} failed with error code {e.returncode}: {e}")
+        with open(errors_file, "wb") as error_log:
+            subprocess.run(
+                run_command,
+                check=True,
+                timeout=TIMEOUT,
+                stdout=subprocess.DEVNULL,
+                stderr=error_log,
+            )
+            start_event.set()
+            result = subprocess.run(
+                exec_command,
+                check=True,
+                timeout=TIMEOUT,
+                stdout=subprocess.PIPE,
+                stderr=error_log,
+            )
+    finally:
+        stop_event.set()
+        # Wake the sampler even if Docker failed before measurement started.
+        start_event.set()
+        try:
+            subprocess.run(
+                ["docker", "stop", docker_name],
+                check=True,
+                timeout=TIMEOUT,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            logging.warning("Could not stop container %s: %s", docker_name, exc)
 
-    # Start power measurement
-    start_event.set()
-
-    # Execute the onnx model user trtexec inside the container
-    run_trtexec = subprocess.Popen(exec_command.split(), stdout=subprocess.PIPE)
-    try:
-        trtexec_output, trtexec_error = run_trtexec.communicate(timeout=TIMEOUT)
-    except subprocess.TimeoutExpired:
-        logging.error(f"{exec_command} timed out!")
-    except subprocess.CalledProcessError as e:
-        logging.error(f"{exec_command}  failed with error code {e.returncode}: {e}")
-
-    # Stop power measurement
-    stop_event.set()
-
-    # Stop the container
-    stop_docker = subprocess.Popen(stop_command.split(), stdout=subprocess.PIPE)
-    try:
-        stop_docker.communicate(timeout=TIMEOUT)
-    except subprocess.TimeoutExpired:
-        logging.error(f"{stop_command} timed out!")
-    except subprocess.CalledProcessError as e:
-        logging.error(f"{stop_command} failed with error code {e.returncode}: {e}")
-
-    output = str(trtexec_output)
-    error = str(trtexec_error)
-
-    decoded_output = bytes(output, "utf-8").decode("unicode_escape")
-    decoded_error = bytes(error, "utf-8").decode("unicode_escape")
+    decoded_output = result.stdout.decode("utf-8", errors="replace")
 
     field_mapping = {
         "Selected Device": "Selected Device",
@@ -116,9 +115,6 @@ def run(
                 break
     with open(outputs_file, "w", encoding="utf-8") as out_file:
         json.dump(gpu_performance, out_file, ensure_ascii=False, indent=4)
-
-    with open(errors_file, "w", encoding="utf-8") as e:
-        e.writelines(decoded_error)
 
 
 class NvidiaSmiError(Exception):

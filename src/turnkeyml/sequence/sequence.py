@@ -107,9 +107,9 @@ class Sequence:
         monitor: Optional[bool] = None,
         track_memory_interval: Optional[float] = None,
         stats_to_save: Optional[Dict] = None,
-    ) -> State:
+    ) -> Optional[State]:
         """
-        Executes the sequence of tools.
+        Executes the sequence of tools. Returns None if the build was skipped.
         """
 
         # Allow monitor to be globally disabled by an environment variable
@@ -224,7 +224,8 @@ class Sequence:
                 # we can print a message
                 self._advance_cursor(tool.unique_name)
                 printing.log_warning(str(e))
-                return
+                state.memory_tracker.stop()
+                return None
 
             # Broad exception is desirable as we want to capture
             # all exceptions (including those we can't anticipate)
