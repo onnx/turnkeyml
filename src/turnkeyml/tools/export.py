@@ -40,13 +40,18 @@ def torchscript_exporter_kwargs() -> dict:
     return {}
 
 
-def _flatten_outputs(values) -> list:
+def _flatten_outputs(values, output_type=None) -> list:
     """
     Return nested model outputs as tensors, in ONNX graph output order.
 
     The exporter also turns Python numbers in the outputs (for example
     `x.shape[0]`) into graph outputs, so they are converted to tensors here.
     """
+    if output_type is not None and output_type.kind() == "OptionalType":
+        output_type = output_type.getElementType()
+    if output_type is not None and output_type.kind() == "ListType":
+        # A scripted list is one ONNX sequence output, not several outputs.
+        return [values]
     if isinstance(values, torch.Tensor):
         return [values]
     if isinstance(values, (Number, np.generic)):
@@ -54,7 +59,16 @@ def _flatten_outputs(values) -> list:
     if isinstance(values, dict):
         values = list(values.values())
     if isinstance(values, (list, tuple)):
-        return [tensor for value in values for tensor in _flatten_outputs(value)]
+        types = (
+            output_type.elements()
+            if output_type is not None and output_type.kind() == "TupleType"
+            else [None] * len(values)
+        )
+        return [
+            output
+            for value, value_type in zip(values, types)
+            for output in _flatten_outputs(value, value_type)
+        ]
     return []
 
 
@@ -314,10 +328,21 @@ def _prepare_model_inputs(model, inputs: dict) -> _ModelInputs:
     return _ModelInputs(tuple(args), kwargs, tuple(arg_names))
 
 
-def _flatten_onnx_inputs(model_inputs: _ModelInputs) -> list:
-    """Return named tensor and numeric inputs in TorchScript flattening order."""
+def _flatten_onnx_inputs(model_inputs: _ModelInputs, model=None) -> list:
+    """Name ONNX inputs, preserving lists in scripted schemas as sequences."""
+    schema_types = (
+        {argument.name: argument.type for argument in model.forward.schema.arguments}
+        if isinstance(model, torch.jit.ScriptModule)
+        else {}
+    )
 
-    def flatten(name, value):
+    def flatten(name, value, value_type=None):
+        if value is None:
+            return []
+        if value_type is not None and value_type.kind() == "OptionalType":
+            value_type = value_type.getElementType()
+        if value_type is not None and value_type.kind() == "ListType":
+            return [(name, value)]
         if isinstance(value, (torch.Tensor, Number, np.generic)):
             return [(name, value)]
         if isinstance(value, dict):
@@ -327,17 +352,22 @@ def _flatten_onnx_inputs(model_inputs: _ModelInputs) -> list:
                 for item in flatten(f"{name}_{key}", child)
             ]
         if isinstance(value, (list, tuple)):
+            types = (
+                value_type.elements()
+                if value_type is not None and value_type.kind() == "TupleType"
+                else [None] * len(value)
+            )
             return [
                 item
-                for index, child in enumerate(value)
-                for item in flatten(f"{name}_{index}", child)
+                for index, (child, child_type) in enumerate(zip(value, types))
+                for item in flatten(f"{name}_{index}", child, child_type)
             ]
         return []
 
     flattened = [
         item
         for name, value in model_inputs.named_values()
-        for item in flatten(name, value)
+        for item in flatten(name, value, schema_types.get(name))
     ]
 
     # Nested paths can collide with real parameter names (for example, x[0]
@@ -357,6 +387,9 @@ def _flatten_onnx_inputs(model_inputs: _ModelInputs) -> list:
 
 
 def _to_numpy(value):
+    if isinstance(value, (list, tuple)):
+        # ORT sequence feeds are lists of arrays, including ragged sequences.
+        return [_to_numpy(child) for child in value]
     if isinstance(value, torch.Tensor):
         return value.detach().cpu().numpy()
     # TorchScript represents Python integers as int64. NumPy 1.x instead uses
@@ -376,7 +409,21 @@ def _outputs_match(actual: list, expected: list, rtol: float, atol: float) -> bo
         )
 
     for actual_output, expected_output in zip(actual, expected):
-        expected_array = expected_output.detach().cpu().numpy()
+        if isinstance(expected_output, (list, tuple)):
+            if not isinstance(actual_output, (list, tuple)) or len(
+                actual_output
+            ) != len(expected_output):
+                print(
+                    "ONNX Runtime and PyTorch sequence output lengths or types differ"
+                )
+                return False
+            if not _outputs_match(actual_output, expected_output, rtol, atol):
+                return False
+            continue
+        if isinstance(actual_output, (list, tuple)):
+            print("ONNX Runtime returned a sequence for a PyTorch tensor output")
+            return False
+        expected_array = _to_numpy(expected_output)
         if actual_output.shape != expected_array.shape:
             print(
                 "ONNX Runtime and PyTorch output shapes differ: "
@@ -413,7 +460,7 @@ def _export_matches_pytorch(
     reference_inputs = model_inputs.clone()
     export_inputs = model_inputs.clone()
     runtime_inputs = model_inputs.clone()
-    flattened_inputs = _flatten_onnx_inputs(runtime_inputs)
+    flattened_inputs = _flatten_onnx_inputs(runtime_inputs, model)
     input_names = [name for name, _ in flattened_inputs]
     input_values = {name: value for name, value in flattened_inputs}
 
@@ -423,8 +470,13 @@ def _export_matches_pytorch(
     try:
         model.eval()
         with torch.no_grad():
+            output_type = (
+                model.forward.schema.returns[0].type
+                if isinstance(model, torch.jit.ScriptModule)
+                else None
+            )
             expected = _flatten_outputs(
-                model(*reference_inputs.args, **reference_inputs.kwargs)
+                model(*reference_inputs.args, **reference_inputs.kwargs), output_type
             )
 
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -514,33 +566,30 @@ class ExportPytorchModel(Tool):
         state.onnx_opset = opset
 
         model_inputs = _prepare_model_inputs(state.results, state.inputs).clone()
-        flattened_inputs = _flatten_onnx_inputs(model_inputs)
+        flattened_inputs = _flatten_onnx_inputs(model_inputs, state.results)
         dummy_input_names = tuple(name for name, _ in flattened_inputs)
-        cached_input_values = {
-            name: np.array(_to_numpy(value), copy=True)
-            for name, value in flattened_inputs
-        }
-
-        # Send torch export warnings to stdout (and therefore the log file)
-        # so that they don't fill up the command line
-        default_warnings = warnings.showwarning
-        warnings.showwarning = _warn_to_stdout
+        cached_input_values = tensor_helpers.deepcopy_inputs(
+            {name: _to_numpy(value) for name, value in flattened_inputs}
+        )
 
         # Export the model to ONNX
         output_path = base_onnx_file(state)
         os.makedirs(onnx_helpers.onnx_dir(state), exist_ok=True)
         exporter_model, exporter_args = _exporter_call(state.results, model_inputs)
 
-        torch.onnx.export(
-            exporter_model,
-            exporter_args,
-            output_path,
-            input_names=dummy_input_names,
-            do_constant_folding=True,
-            opset_version=opset,
-            verbose=False,
-            **torchscript_exporter_kwargs(),
-        )
+        # Restore warning handling even when the exporter raises an exception.
+        with warnings.catch_warnings():
+            warnings.showwarning = _warn_to_stdout
+            torch.onnx.export(
+                exporter_model,
+                exporter_args,
+                output_path,
+                input_names=dummy_input_names,
+                do_constant_folding=True,
+                opset_version=opset,
+                verbose=False,
+                **torchscript_exporter_kwargs(),
+            )
         if isinstance(exporter_model, _ExporterModel):
             _strip_wrapper_scope(output_path)
 
@@ -557,9 +606,6 @@ class ExportPytorchModel(Tool):
         state.expected_input_shapes, state.expected_input_dtypes = (
             build.get_shapes_and_dtypes(state.inputs)
         )
-
-        # Restore default warnings behavior
-        warnings.showwarning = default_warnings
 
         tensor_helpers.save_inputs(
             [state.inputs],

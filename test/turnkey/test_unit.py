@@ -4,11 +4,13 @@ Miscellaneous unit tests
 
 import os
 import sys
-from typing import Dict
+import warnings
+from typing import Dict, List
 from unittest.mock import patch
 
 import numpy as np
 import onnx
+import onnxruntime
 import pytest
 import torch
 
@@ -48,6 +50,16 @@ def export_matches(model, model_inputs) -> bool:
 class _IntegerScalarModel(torch.nn.Module):
     def forward(self, x: torch.Tensor, offset: int = 2) -> torch.Tensor:
         return x + offset
+
+
+class _SequenceInputModel(torch.nn.Module):
+    def forward(self, xs: List[torch.Tensor]) -> torch.Tensor:
+        return xs[0] + xs[-1]
+
+
+class _SequenceOutputModel(torch.nn.Module):
+    def forward(self, x: torch.Tensor) -> List[torch.Tensor]:
+        return [x, x + 1]
 
 
 class RecordingState:
@@ -140,6 +152,84 @@ class TestUnit:
 
 
 class TestExportVerification:
+    def test_scripted_sequence_verification(self):
+        model = torch.jit.script(_SequenceInputModel())
+        state = RecordingState(
+            model,
+            {"xs": [torch.tensor([1.0]), torch.tensor([2.0, 3.0])]},
+        )
+        VerifyOnnxExporter().run(state)
+        assert state.stats[filesystem.Keys.TORCH_ONNX_EXPORT_VALIDITY] == "valid"
+
+    def test_scripted_sequence_export_and_cache(self, tmp_path):
+        state = RecordingState(
+            torch.jit.script(_SequenceInputModel()),
+            {"xs": [torch.tensor([1.0]), torch.tensor([2.0, 3.0])]},
+            cache_dir=str(tmp_path),
+            build_name="scripted-sequence",
+        )
+        ExportPytorchModel().run(state)
+        graph = onnx.load(state.results).graph
+        assert [value.name for value in graph.input] == ["xs"]
+        assert graph.input[0].type.HasField("sequence_type")
+        assert state.expected_input_shapes == {"xs[0]": (1,), "xs[1]": (2,)}
+        assert state.expected_input_dtypes == {"xs[0]": "float32", "xs[1]": "float32"}
+        inputs_file = onnx_helpers.original_inputs_file(
+            state.cache_dir, state.build_name
+        )
+        cached = np.load(inputs_file, allow_pickle=True)[0]
+        assert isinstance(cached["xs"], list)
+        session = onnxruntime.InferenceSession(
+            state.results, providers=["CPUExecutionProvider"]
+        )
+        np.testing.assert_array_equal(session.run(None, cached)[0], [3.0, 4.0])
+        # A sequence must remain a list, including when its tensor elements are downcast.
+        converted = tensor_helpers.save_inputs([cached], inputs_file, downcast=True)[0]
+        assert isinstance(converted["xs"], list)
+        assert [value.dtype for value in converted["xs"]] == [np.float16, np.float16]
+        assert cached["xs"][0].dtype == np.float32
+
+    def test_scripted_sequence_output_verification(self):
+        model = torch.jit.script(_SequenceOutputModel())
+        assert export_matches(
+            model, _prepare_model_inputs(model, {"x": torch.tensor([1.0, 2.0])})
+        )
+
+    @pytest.mark.parametrize(
+        "actual",
+        [
+            [[np.zeros(2, dtype=np.float32)]],
+            [[np.ones(2, dtype=np.float64)]],
+            [[np.ones(3, dtype=np.float32)]],
+            [[]],
+            [np.ones(2, dtype=np.float32)],
+        ],
+        ids=["values", "dtype", "shape", "length", "tensor-instead-of-sequence"],
+    )
+    def test_sequence_output_mismatches_are_invalid(self, actual):
+        assert not _outputs_match(actual, [[torch.ones(2)]], rtol=RTOL, atol=ATOL)
+
+    def test_sequence_instead_of_tensor_output_is_invalid(self):
+        assert not _outputs_match(
+            [[np.ones(2, dtype=np.float32)]], [torch.ones(2)], rtol=RTOL, atol=ATOL
+        )
+
+    def test_export_failure_restores_warning_handler(self, tmp_path):
+        state = RecordingState(
+            torch.nn.Identity(),
+            {"input": torch.ones(1)},
+            cache_dir=str(tmp_path),
+            build_name="failed-export",
+        )
+        original_handler = warnings.showwarning
+        try:
+            with patch("torch.onnx.export", side_effect=RuntimeError("export failed")):
+                with pytest.raises(RuntimeError, match="export failed"):
+                    ExportPytorchModel().run(state)
+            assert warnings.showwarning is original_handler
+        finally:
+            warnings.showwarning = original_handler
+
     def test_scriptmodule_bypasses_eager_export_wrapper(self):
         class DifferenceModel(torch.nn.Module):
             def forward(self, x, y):

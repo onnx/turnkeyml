@@ -75,30 +75,34 @@ def check_shapes_and_dtypes(
 
 def save_inputs(inputs, inputs_file, input_dtypes=None, downcast=True):
 
+    def convert(value, name):
+        if isinstance(value, dict):
+            return {
+                key: convert(child, f"{name}[{key}]") for key, child in value.items()
+            }
+        if isinstance(value, (list, tuple)):
+            children = [
+                convert(child, f"{name}[{index}]") for index, child in enumerate(value)
+            ]
+            return tuple(children) if isinstance(value, tuple) else children
+        if torch.is_tensor(value):
+            value = value.cpu().detach().numpy()
+        if not downcast or not hasattr(value, "dtype"):
+            return value
+        if input_dtypes is not None and input_dtypes.get(name) is not None:
+            return value.astype(input_dtypes[name])
+        if value.dtype in (np.float32, np.float64):
+            return value.astype("float16")
+        if value.dtype == np.int64:
+            return value.astype("int32")
+        return value
+
     # Detach and downcast inputs
     inputs_converted = deepcopy_inputs(inputs)
     for i in range(len(inputs_converted)):
         inputs_converted[i] = {
-            k: v for k, v in inputs_converted[i].items() if v is not None
+            k: convert(v, k) for k, v in inputs_converted[i].items() if v is not None
         }
-        for k in inputs_converted[i].keys():
-            if not hasattr(inputs_converted[i][k], "dtype"):
-                continue
-            if torch.is_tensor(inputs_converted[i][k]):
-                inputs_converted[i][k] = inputs_converted[i][k].cpu().detach().numpy()
-            if downcast:
-                if input_dtypes is not None and input_dtypes[k] is not None:
-                    inputs_converted[i][k] = inputs_converted[i][k].astype(
-                        input_dtypes[k]
-                    )
-                    continue
-                if (
-                    inputs_converted[i][k].dtype == np.float32
-                    or inputs_converted[i][k].dtype == np.float64
-                ):
-                    inputs_converted[i][k] = inputs_converted[i][k].astype("float16")
-                if inputs_converted[i][k].dtype == np.int64:
-                    inputs_converted[i][k] = inputs_converted[i][k].astype("int32")
 
     # Save models inputs to file for later profiling
     if os.path.isfile(inputs_file):
