@@ -1,0 +1,10 @@
+# Minimum numerical dependencies, tested with both NumPy 1.26 and 2.0.
+# Other dependencies use their newest compatible versions.
+onnx==1.16.0
+torch==2.5.1
+# timm imports torchvision, whose version must match PyTorch.
+torchvision==0.20.1
+pandas==2.2.2
+matplotlib==3.9.0
+onnxruntime==1.19.0; platform_system == "Linux"
+onnxruntime-directml==1.19.0; platform_system == "Windows"
