@@ -19,16 +19,15 @@ import turnkeyml.common.build as build
 import turnkeyml.common.exceptions as exceptions
 import turnkeyml.common.onnx_helpers as onnx_helpers
 import turnkeyml.common.tensor_helpers as tensor_helpers
+from turnkeyml.common.model_inputs import ModelInputs, prepare_model_inputs
 from turnkeyml.cli.parser_helpers import decode_args, encode_args
 from turnkeyml.tools.export import (
     ExportPytorchModel,
     VerifyOnnxExporter,
-    _ModelInputs,
     _exporter_call,
     _export_matches_pytorch,
     _flatten_onnx_inputs,
     _outputs_match,
-    _prepare_model_inputs,
     _to_numpy,
 )
 from turnkeyml.tools.discovery.discover import _bind_model_inputs
@@ -50,6 +49,11 @@ def export_matches(model, model_inputs) -> bool:
 class _IntegerScalarModel(torch.nn.Module):
     def forward(self, x: torch.Tensor, offset: int = 2) -> torch.Tensor:
         return x + offset
+
+
+class _FloatScalarOutputModel(torch.nn.Module):
+    def forward(self, x: torch.Tensor) -> float:
+        return float(x.sum())
 
 
 class _SequenceInputModel(torch.nn.Module):
@@ -152,6 +156,78 @@ class TestUnit:
 
 
 class TestExportVerification:
+    @pytest.mark.parametrize("input_dtype", [torch.float32, torch.float64])
+    @pytest.mark.parametrize("default_dtype", [torch.float32, torch.float64])
+    def test_python_float_output_preserves_values(self, input_dtype, default_dtype):
+        previous_dtype = torch.get_default_dtype()
+        try:
+            torch.set_default_dtype(default_dtype)
+            state = RecordingState(
+                torch.jit.script(_FloatScalarOutputModel()),
+                {"x": torch.tensor([2.0], dtype=input_dtype)},
+            )
+            VerifyOnnxExporter().run(state)
+            assert state.stats[filesystem.Keys.TORCH_ONNX_EXPORT_VALIDITY] == "valid"
+        finally:
+            torch.set_default_dtype(previous_dtype)
+
+    @pytest.mark.parametrize(
+        "actual, expected, matches",
+        [
+            (np.array(2.0, dtype=np.float32), 2.0, True),
+            (np.array(2.0, dtype=np.float64), 2.0, True),
+            (np.array(3.0), 2.0, False),
+            (np.array(2, dtype=np.int64), 2.0, False),
+            (np.array(True), 1.0, False),
+            (np.array([2.0]), 2.0, False),
+            (np.array(2.0, dtype=np.float64), np.float32(2.0), False),
+            (np.array(2.0, dtype=np.float32), np.float64(2.0), False),
+        ],
+    )
+    def test_scalar_output_comparison_checks_kind_shape_and_value(
+        self, actual, expected, matches
+    ):
+        assert _outputs_match([actual], [expected], rtol=RTOL, atol=ATOL) == matches
+
+    @pytest.mark.parametrize("input_name", ["model.x", "/model/x"])
+    @pytest.mark.parametrize("opset", [8, build.DEFAULT_ONNX_OPSET])
+    def test_wrapper_cleanup_preserves_runtime_input_names(
+        self, tmp_path, input_name, opset
+    ):
+        class NamedInputModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(2, 1)
+
+            def forward(self, **kw):
+                return self.linear(kw[input_name])
+
+        model = NamedInputModel()
+        inputs = {input_name: torch.tensor([[2.0, 3.0]])}
+        expected = model(**inputs).detach().numpy()
+        state = RecordingState(
+            model, inputs, cache_dir=str(tmp_path), build_name="named-input"
+        )
+        VerifyOnnxExporter().run(state)
+        assert state.stats[filesystem.Keys.TORCH_ONNX_EXPORT_VALIDITY] == "valid"
+        ExportPytorchModel().run(state, opset=opset)
+        assert list(state.inputs) == [input_name]
+        assert onnx_helpers.get_input_names(state.results) == [input_name]
+        assert {
+            tensor.name for tensor in onnx.load(state.results).graph.initializer
+        } == set(model.state_dict())
+        inputs_file = onnx_helpers.original_inputs_file(
+            state.cache_dir, state.build_name
+        )
+        cached = np.load(inputs_file, allow_pickle=True)[0]
+        assert list(cached) == [input_name]
+        session = onnxruntime.InferenceSession(
+            state.results, providers=["CPUExecutionProvider"]
+        )
+        np.testing.assert_allclose(
+            session.run(None, cached)[0], expected, rtol=RTOL, atol=ATOL
+        )
+
     def test_scripted_sequence_verification(self):
         model = torch.jit.script(_SequenceInputModel())
         state = RecordingState(
@@ -192,7 +268,7 @@ class TestExportVerification:
     def test_scripted_sequence_output_verification(self):
         model = torch.jit.script(_SequenceOutputModel())
         assert export_matches(
-            model, _prepare_model_inputs(model, {"x": torch.tensor([1.0, 2.0])})
+            model, prepare_model_inputs(model, {"x": torch.tensor([1.0, 2.0])})
         )
 
     @pytest.mark.parametrize(
@@ -239,7 +315,7 @@ class TestExportVerification:
             DifferenceModel(),
             (torch.tensor([1.0]), torch.tensor([2.0])),
         )
-        model_inputs = _prepare_model_inputs(
+        model_inputs = prepare_model_inputs(
             model,
             {"y": torch.tensor([10.0]), "x": torch.tensor([3.0])},
         )
@@ -254,7 +330,7 @@ class TestExportVerification:
 
     def test_scriptmodule_integer_scalar_uses_int64_runtime_feed(self):
         model = torch.jit.script(_IntegerScalarModel())
-        model_inputs = _prepare_model_inputs(model, {"x": torch.tensor([1.0, 2.0])})
+        model_inputs = prepare_model_inputs(model, {"x": torch.tensor([1.0, 2.0])})
 
         assert model_inputs.arg_names == ("x", "offset")
         assert model_inputs.args[1] == 2
@@ -288,7 +364,7 @@ class TestExportVerification:
         leaf = torch.arange(4.0, requires_grad=True)
         tensor = leaf * 2
         view = tensor[1:]
-        model_inputs = _ModelInputs(
+        model_inputs = ModelInputs(
             args=([tensor, tensor, view],),
             kwargs={"same_tensor": tensor},
             arg_names=("values",),
@@ -330,7 +406,7 @@ class TestExportVerification:
         assert list(inputs) == ["x", "extras"]
         assert list(inputs["extras"]) == ["x"]
         assert "extras[x]" in build.get_shapes_and_dtypes(inputs)[0]
-        model_inputs = _prepare_model_inputs(model, inputs)
+        model_inputs = prepare_model_inputs(model, inputs)
         assert list(model_inputs.kwargs) == ["x"]
         assert export_matches(model, model_inputs)
 
@@ -340,7 +416,7 @@ class TestExportVerification:
                 return batch["x"] * 2
 
         model = DictBatchModel()
-        model_inputs = _prepare_model_inputs(
+        model_inputs = prepare_model_inputs(
             model, {"batch": {"x": torch.tensor([1.0, 2.0])}}
         )
 
@@ -363,7 +439,7 @@ class TestExportVerification:
         assert len(inputs["xs"]) == 1
         assert isinstance(inputs["xs"][0], list)
 
-        model_inputs = _prepare_model_inputs(model, inputs)
+        model_inputs = prepare_model_inputs(model, inputs)
         assert len(model_inputs.args) == 1
         assert isinstance(model_inputs.args[0], list)
         assert export_matches(model, model_inputs)
@@ -402,7 +478,7 @@ class TestExportVerification:
                 return x[0] + x_0
 
         model = CollidingNamesModel()
-        model_inputs = _prepare_model_inputs(
+        model_inputs = prepare_model_inputs(
             model,
             {
                 "x": [torch.tensor([1.0])],
@@ -433,7 +509,7 @@ class TestExportVerification:
 
         # Discovery historically inserted keyword arguments before positional
         # arguments. Binding must follow the forward signature, not dict order.
-        model_inputs = _prepare_model_inputs(model, {"y": y, "x": x})
+        model_inputs = prepare_model_inputs(model, {"y": y, "x": x})
         assert model_inputs.args[0] is x
         assert model_inputs.args[1] is y
 
@@ -449,7 +525,7 @@ class TestExportVerification:
                 return x * scale
 
         model = ScalarModel()
-        model_inputs = _prepare_model_inputs(model, {"x": torch.tensor([1.0, 2.0])})
+        model_inputs = prepare_model_inputs(model, {"x": torch.tensor([1.0, 2.0])})
         assert model_inputs.arg_names == ("x", "scale")
         assert export_matches(model, model_inputs)
 
@@ -479,7 +555,7 @@ class TestExportVerification:
                 return x.shape[0], x * 2
 
         model = ShapeAndValueModel()
-        model_inputs = _prepare_model_inputs(model, {"x": torch.ones(3)})
+        model_inputs = prepare_model_inputs(model, {"x": torch.ones(3)})
         assert export_matches(model, model_inputs)
 
         state = RecordingState(model, {"x": torch.ones(3)})
@@ -498,7 +574,7 @@ class TestExportVerification:
         # Tools such as the torch runtime call model(**state.inputs).
         assert list(inputs) == ["x", "a"]
         torch.testing.assert_close(model(**inputs), torch.tensor([2.0]))
-        model_inputs = _prepare_model_inputs(model, inputs)
+        model_inputs = prepare_model_inputs(model, inputs)
         assert list(model_inputs.kwargs) == ["a"]
         assert export_matches(model, model_inputs)
 
@@ -513,7 +589,7 @@ class TestExportVerification:
 
         assert list(inputs) == ["x", "kw"]
         assert list(inputs["kw"]) == ["kw"]
-        model_inputs = _prepare_model_inputs(model, inputs)
+        model_inputs = prepare_model_inputs(model, inputs)
         assert list(model_inputs.kwargs) == ["kw"]
         torch.testing.assert_close(
             model(*model_inputs.args, **model_inputs.kwargs), torch.tensor([2.0])
@@ -537,7 +613,7 @@ class TestExportVerification:
         assert list(keyword_inputs) == ["x", "y"]
         assert list(mixed_inputs) == ["x", "y"]
         torch.testing.assert_close(model(**mixed_inputs), torch.tensor([2.0]))
-        assert export_matches(model, _prepare_model_inputs(model, mixed_inputs))
+        assert export_matches(model, prepare_model_inputs(model, mixed_inputs))
 
     def test_input_shapes_accept_non_numeric_container_values(self):
         shapes, dtypes = build.get_shapes_and_dtypes(
@@ -567,7 +643,7 @@ class TestExportVerification:
             (dict_model, {"x": x, "d": {"y": x}}),
         ]
         for model, inputs in cases:
-            model_inputs = _prepare_model_inputs(model, inputs)
+            model_inputs = prepare_model_inputs(model, inputs)
             with pytest.raises(exceptions.ToolError, match="eager"):
                 _exporter_call(model, model_inputs)
 

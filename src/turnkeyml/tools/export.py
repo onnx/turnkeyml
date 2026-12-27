@@ -5,7 +5,6 @@ import sys
 import argparse
 import tempfile
 import traceback
-from dataclasses import dataclass
 from numbers import Number
 
 import numpy as np
@@ -18,6 +17,7 @@ import turnkeyml.common.build as build
 import turnkeyml.common.tensor_helpers as tensor_helpers
 import turnkeyml.common.onnx_helpers as onnx_helpers
 import turnkeyml.common.filesystem as fs
+from turnkeyml.common.model_inputs import ModelInputs, prepare_model_inputs
 from turnkeyml.state import State
 
 
@@ -42,10 +42,11 @@ def torchscript_exporter_kwargs() -> dict:
 
 def _flatten_outputs(values, output_type=None) -> list:
     """
-    Return nested model outputs as tensors, in ONNX graph output order.
+    Return nested model outputs in ONNX graph output order.
 
     The exporter also turns Python numbers in the outputs (for example
-    `x.shape[0]`) into graph outputs, so they are converted to tensors here.
+    `x.shape[0]`) into graph outputs. Keep their Python types: converting a
+    Python float to a tensor would assign the global default floating dtype.
     """
     if output_type is not None and output_type.kind() == "OptionalType":
         output_type = output_type.getElementType()
@@ -55,7 +56,7 @@ def _flatten_outputs(values, output_type=None) -> list:
     if isinstance(values, torch.Tensor):
         return [values]
     if isinstance(values, (Number, np.generic)):
-        return [torch.tensor(values)]
+        return [values]
     if isinstance(values, dict):
         values = list(values.values())
     if isinstance(values, (list, tuple)):
@@ -72,30 +73,10 @@ def _flatten_outputs(values, output_type=None) -> list:
     return []
 
 
-@dataclass(frozen=True)
-class _ModelInputs:
-    args: tuple
-    kwargs: dict
-    arg_names: tuple
-
-    def clone(self):
-        # One deepcopy call shares a memo across args and kwargs, preserving
-        # repeated tensor identities and storage aliases within this clone.
-        args, kwargs = tensor_helpers.deepcopy_inputs((self.args, self.kwargs))
-        return __class__(
-            args=args,
-            kwargs=kwargs,
-            arg_names=self.arg_names,
-        )
-
-    def named_values(self):
-        return [*zip(self.arg_names, self.args), *self.kwargs.items()]
-
-
 class _ExporterModel(torch.nn.Module):
     """Expose every bound model input positionally to the legacy exporter."""
 
-    def __init__(self, model, model_inputs: _ModelInputs):
+    def __init__(self, model, model_inputs: ModelInputs):
         super().__init__()
         self.model = model
         self.positional_count = len(model_inputs.args)
@@ -120,7 +101,7 @@ def _graphs(graph):
                     yield from _graphs(subgraph)
 
 
-def _strip_wrapper_scope(onnx_file: str):
+def _strip_wrapper_scope(onnx_file: str, input_names):
     """
     Remove the scope that _ExporterModel adds to exported names.
 
@@ -129,6 +110,7 @@ def _strip_wrapper_scope(onnx_file: str):
     Rename them to `linear.weight` and `/linear/Gemm`, the names a direct
     export produces and that match the PyTorch state_dict keys. The file is
     left unchanged if a renamed value would collide with an existing name.
+    Explicit runtime input names belong to the caller, not to the wrapper.
     """
 
     def unscoped(name):
@@ -153,7 +135,12 @@ def _strip_wrapper_scope(onnx_file: str):
             value_names.update(node.output)
     value_names.discard("")
 
-    renames = {name: unscoped(name) for name in value_names if unscoped(name) != name}
+    runtime_input_names = set(input_names)
+    renames = {
+        name: unscoped(name)
+        for name in value_names - runtime_input_names
+        if unscoped(name) != name
+    }
     if not renames:
         return
     kept_names = value_names - renames.keys()
@@ -174,7 +161,7 @@ def _strip_wrapper_scope(onnx_file: str):
     onnx.save(model, onnx_file)
 
 
-def _exporter_call(model, model_inputs: _ModelInputs):
+def _exporter_call(model, model_inputs: ModelInputs):
     """Return a wrapper and args that bypass legacy keyword normalization."""
     # ScriptModules already have a fixed scripted call schema. Wrapping one in
     # an eager nn.Module makes the legacy exporter try to trace the scripted
@@ -200,135 +187,7 @@ def _exporter_call(model, model_inputs: _ModelInputs):
     return _ExporterModel(model, model_inputs), (*values, {})
 
 
-def _prepare_model_inputs(model, inputs: dict) -> _ModelInputs:
-    """Bind named discovered inputs to a model call in signature order."""
-    if isinstance(model, torch.jit.ScriptModule):
-        schema_arguments = [
-            argument
-            for argument in model.forward.schema.arguments
-            if argument.name != "self"
-        ]
-        schema_names = [argument.name for argument in schema_arguments]
-        unknown_inputs = [name for name in inputs if name not in schema_names]
-        if unknown_inputs:
-            raise ValueError(
-                f"Input names {unknown_inputs} not found in the scripted model's "
-                f"forward schema. Available input names are: {schema_names}"
-            )
-
-        args = []
-        arg_names = []
-        kwargs = {}
-        for argument in schema_arguments:
-            if argument.name in inputs:
-                value = inputs[argument.name]
-            elif argument.has_default_value():
-                value = argument.default_value
-            else:
-                raise ValueError(
-                    f"Required input {argument.name} is missing from the scripted "
-                    "model inputs"
-                )
-
-            if argument.kwarg_only:
-                kwargs[argument.name] = value
-            else:
-                args.append(value)
-                arg_names.append(argument.name)
-
-        return _ModelInputs(
-            args=tuple(args),
-            kwargs=kwargs,
-            arg_names=tuple(arg_names),
-        )
-
-    parameters = inspect.signature(model.forward).parameters
-    accepts_extra_keywords = any(
-        parameter.kind == inspect.Parameter.VAR_KEYWORD
-        for parameter in parameters.values()
-    )
-    unknown_inputs = [name for name in inputs if name not in parameters]
-    if unknown_inputs and not accepts_extra_keywords:
-        raise ValueError(
-            f"Input names {unknown_inputs} not found in the model's forward method. "
-            f"Available input names are: {list(parameters)}"
-        )
-
-    args = []
-    arg_names = []
-    kwargs = {}
-    positional_open = True
-
-    for parameter in parameters.values():
-        if parameter.kind == inspect.Parameter.VAR_KEYWORD:
-            if parameter.name in inputs:
-                values = inputs[parameter.name]
-                if isinstance(values, dict):
-                    kwargs.update(values)
-                else:
-                    # Compatibility with the previously flattened discovery
-                    # representation for `model(extras=value)`.
-                    kwargs[parameter.name] = values
-            continue
-        if parameter.kind == inspect.Parameter.VAR_POSITIONAL:
-            if parameter.name in inputs:
-                values = inputs[parameter.name]
-                # Discovery uses a tuple for the *args boundary. A list can be
-                # one argument to *args and must not be expanded implicitly.
-                if not isinstance(values, tuple):
-                    values = (values,)
-                for index, value in enumerate(values):
-                    args.append(value)
-                    arg_names.append(f"{parameter.name}_{index}")
-            continue
-
-        if parameter.name not in inputs:
-            if parameter.default is not inspect.Parameter.empty:
-                if (
-                    parameter.kind
-                    in (
-                        inspect.Parameter.POSITIONAL_ONLY,
-                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                    )
-                    and positional_open
-                ):
-                    args.append(parameter.default)
-                    arg_names.append(parameter.name)
-                else:
-                    kwargs[parameter.name] = parameter.default
-                continue
-            if parameter.kind in (
-                inspect.Parameter.POSITIONAL_ONLY,
-                inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            ):
-                positional_open = False
-            continue
-
-        value = inputs[parameter.name]
-        if parameter.kind == inspect.Parameter.POSITIONAL_ONLY:
-            if not positional_open:
-                raise ValueError(
-                    f"Cannot bind positional-only input {parameter.name} after an "
-                    "omitted positional parameter"
-                )
-            args.append(value)
-            arg_names.append(parameter.name)
-        elif (
-            parameter.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD
-            and positional_open
-        ):
-            args.append(value)
-            arg_names.append(parameter.name)
-        else:
-            kwargs[parameter.name] = value
-
-    for name in unknown_inputs:
-        kwargs[name] = inputs[name]
-
-    return _ModelInputs(tuple(args), kwargs, tuple(arg_names))
-
-
-def _flatten_onnx_inputs(model_inputs: _ModelInputs, model=None) -> list:
+def _flatten_onnx_inputs(model_inputs: ModelInputs, model=None) -> list:
     """Name ONNX inputs, preserving lists in scripted schemas as sequences."""
     schema_types = (
         {argument.name: argument.type for argument in model.forward.schema.arguments}
@@ -430,7 +289,15 @@ def _outputs_match(actual: list, expected: list, rtol: float, atol: float) -> bo
                 f"{actual_output.shape} != {expected_array.shape}"
             )
             return False
-        if actual_output.dtype != expected_array.dtype:
+        if isinstance(expected_output, (bool, int, float, complex)) and not isinstance(
+            expected_output, np.generic
+        ):
+            # Python scalars carry a numeric kind but no tensor dtype. For
+            # example, float(x.sum()) can export as either float32 or float64.
+            dtype_matches = actual_output.dtype.kind == expected_array.dtype.kind
+        else:
+            dtype_matches = actual_output.dtype == expected_array.dtype
+        if not dtype_matches:
             print(
                 "ONNX Runtime and PyTorch output dtypes differ: "
                 f"{actual_output.dtype} != {expected_array.dtype}"
@@ -451,7 +318,7 @@ def _outputs_match(actual: list, expected: list, rtol: float, atol: float) -> bo
 
 
 def _export_matches_pytorch(
-    model, model_inputs: _ModelInputs, opset: int, rtol: float, atol: float
+    model, model_inputs: ModelInputs, opset: int, rtol: float, atol: float
 ) -> bool:
     """
     Export the model with the TorchScript exporter, run the ONNX file with
@@ -565,7 +432,7 @@ class ExportPytorchModel(Tool):
 
         state.onnx_opset = opset
 
-        model_inputs = _prepare_model_inputs(state.results, state.inputs).clone()
+        model_inputs = prepare_model_inputs(state.results, state.inputs).clone()
         flattened_inputs = _flatten_onnx_inputs(model_inputs, state.results)
         dummy_input_names = tuple(name for name, _ in flattened_inputs)
         cached_input_values = tensor_helpers.deepcopy_inputs(
@@ -591,7 +458,7 @@ class ExportPytorchModel(Tool):
                 **torchscript_exporter_kwargs(),
             )
         if isinstance(exporter_model, _ExporterModel):
-            _strip_wrapper_scope(output_path)
+            _strip_wrapper_scope(output_path, dummy_input_names)
 
         # Save output names to ensure we are preserving the order of the outputs
         state.expected_output_names = onnx_helpers.get_output_names(output_path)
@@ -689,7 +556,7 @@ class VerifyOnnxExporter(Tool):
 
             if _export_matches_pytorch(
                 state.results,
-                _prepare_model_inputs(state.results, state.inputs),
+                prepare_model_inputs(state.results, state.inputs),
                 opset=opset,
                 rtol=1.3e-6,
                 atol=1e-5,

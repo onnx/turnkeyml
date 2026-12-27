@@ -13,6 +13,7 @@ import turnkeyml.common.build as build
 import turnkeyml.common.exceptions as exp
 import turnkeyml.common.filesystem as fs
 from turnkeyml.common.filesystem import Stats
+from turnkeyml.common.model_inputs import prepare_model_inputs
 
 
 class TorchRT(BaseRT):
@@ -97,6 +98,10 @@ class TorchRT(BaseRT):
                 f"Only Pytorch models are valid when runtime is {self.runtime}"
             )
 
+        # Discovery retains positional and variadic argument boundaries. Bind
+        # before compilation wraps forward with a generic call signature.
+        self.model_inputs = prepare_model_inputs(self.model, self.inputs)
+
         # Compile the model
         start_time = time.perf_counter()
         with build.Logger("Preparing torch model", self.compile_logfile_path):
@@ -146,7 +151,7 @@ class TorchRT(BaseRT):
 
         while counter < iterations and total_time < time_limit:
             start_time = time.perf_counter()
-            self.model(**self.inputs)
+            self.model(*self.model_inputs.args, **self.model_inputs.kwargs)
             end_time = time.perf_counter()
             total_time = total_time + end_time - start_time
             counter = counter + 1
