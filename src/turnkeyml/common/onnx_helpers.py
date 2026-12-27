@@ -47,6 +47,25 @@ def get_output_names(
     return [node.name for node in onnx_model.graph.output]  # pylint: disable=no-member
 
 
+def get_input_names(
+    onnx_model: Union[str, onnx.ModelProto],
+):  # pylint: disable=no-member
+    """Return runtime input names in ONNX graph order."""
+    if not isinstance(onnx_model, onnx.ModelProto):  # pylint: disable=no-member
+        onnx_model = onnx.load(onnx_model)
+    # Opset 8 and older represent initializers as graph inputs too, but they are
+    # model parameters rather than values callers must provide at runtime.
+    initializer_names = {
+        initializer.name
+        for initializer in onnx_model.graph.initializer  # pylint: disable=no-member
+    }
+    return [
+        node.name
+        for node in onnx_model.graph.input  # pylint: disable=no-member
+        if node.name not in initializer_names
+    ]
+
+
 def parameter_count(model):
     weights = model.graph.initializer
     parameter_count = 0

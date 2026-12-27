@@ -10,6 +10,35 @@ import turnkeyml.common.exceptions as exp
 import turnkeyml.common.build as build
 
 
+def deepcopy_inputs(value):
+    """Copy model inputs while preserving tensor identities and storage aliases."""
+    tensor_memo = {}
+    visited = set()
+
+    def collect_tensors(item):
+        item_id = id(item)
+        if item_id in visited:
+            return
+        visited.add(item_id)
+
+        if torch.is_tensor(item):
+            # Detaching first makes non-leaf tensors safe for deepcopy. Distinct
+            # views remain backed by the same storage, and repeated tensors use
+            # the same detached object through deepcopy's memo.
+            tensor_memo[item_id] = item.detach()
+        elif isinstance(item, dict):
+            for key, child in item.items():
+                collect_tensors(key)
+                collect_tensors(child)
+        elif isinstance(item, (list, tuple, set)):
+            for child in item:
+                collect_tensors(child)
+
+    collect_tensors(value)
+    detached = copy.deepcopy(value, tensor_memo)
+    return copy.deepcopy(detached)
+
+
 # Checks whether a given input has the expected shape
 def check_shapes_and_dtypes(
     inputs, expected_shapes, expected_dtypes, expect_downcast=False, raise_error=True
@@ -46,30 +75,34 @@ def check_shapes_and_dtypes(
 
 def save_inputs(inputs, inputs_file, input_dtypes=None, downcast=True):
 
+    def convert(value, name):
+        if isinstance(value, dict):
+            return {
+                key: convert(child, f"{name}[{key}]") for key, child in value.items()
+            }
+        if isinstance(value, (list, tuple)):
+            children = [
+                convert(child, f"{name}[{index}]") for index, child in enumerate(value)
+            ]
+            return tuple(children) if isinstance(value, tuple) else children
+        if torch.is_tensor(value):
+            value = value.cpu().detach().numpy()
+        if not downcast or not hasattr(value, "dtype"):
+            return value
+        if input_dtypes is not None and input_dtypes.get(name) is not None:
+            return value.astype(input_dtypes[name])
+        if value.dtype in (np.float32, np.float64):
+            return value.astype("float16")
+        if value.dtype == np.int64:
+            return value.astype("int32")
+        return value
+
     # Detach and downcast inputs
-    inputs_converted = copy.deepcopy(inputs)
+    inputs_converted = deepcopy_inputs(inputs)
     for i in range(len(inputs_converted)):
         inputs_converted[i] = {
-            k: v for k, v in inputs_converted[i].items() if v is not None
+            k: convert(v, k) for k, v in inputs_converted[i].items() if v is not None
         }
-        for k in inputs_converted[i].keys():
-            if not hasattr(inputs_converted[i][k], "dtype"):
-                continue
-            if torch.is_tensor(inputs_converted[i][k]):
-                inputs_converted[i][k] = inputs_converted[i][k].cpu().detach().numpy()
-            if downcast:
-                if input_dtypes is not None and input_dtypes[k] is not None:
-                    inputs_converted[i][k] = inputs_converted[i][k].astype(
-                        input_dtypes[k]
-                    )
-                    continue
-                if (
-                    inputs_converted[i][k].dtype == np.float32
-                    or inputs_converted[i][k].dtype == np.float64
-                ):
-                    inputs_converted[i][k] = inputs_converted[i][k].astype("float16")
-                if inputs_converted[i][k].dtype == np.int64:
-                    inputs_converted[i][k] = inputs_converted[i][k].astype("int32")
 
     # Save models inputs to file for later profiling
     if os.path.isfile(inputs_file):

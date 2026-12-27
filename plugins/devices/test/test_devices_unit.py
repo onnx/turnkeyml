@@ -6,14 +6,78 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import torch
 
 import turnkeyml.common.build as build
+import turnkeyml.tools.discovery.discover as discovery
 import turnkeyml_plugin_devices.common.run.performance as performance
 import turnkeyml_plugin_devices.common.run.plugin_helpers as plugin_helpers
 from turnkeyml_plugin_devices.onnxrt.execute import get_cpu_specs
+from turnkeyml_plugin_devices.torchrt.runtime import TorchRT
+
+
+class _KeywordModel(torch.nn.Module):
+    def forward(self, x, **kw):
+        return x + kw["kw"]
+
+
+class _PositionalModel(torch.nn.Module):
+    def forward(self, x, /, *xs, scale=1, **kw):
+        return (x + xs[0][0] + xs[0][1] + kw["x"]) * scale
 
 
 class TestDevicesUnit:
+    @pytest.mark.parametrize("compiled", [False, True])
+    @pytest.mark.parametrize("variadic", [False, True])
+    def test_discovered_inputs_run_in_torch_runtime(self, tmp_path, compiled, variadic):
+        if variadic:
+            model = _PositionalModel()
+            args = (torch.tensor([2.0]), [torch.tensor([3.0]), torch.tensor([4.0])])
+            kwargs = {"x": torch.tensor([5.0]), "scale": 2}
+        else:
+            model = _KeywordModel()
+            args = (torch.tensor([2.0]),)
+            kwargs = {"kw": torch.tensor([7.0])}
+        expected = model(*args, **kwargs)
+        invocation = SimpleNamespace(invocation_hash="call", inputs=(args, kwargs))
+        info = SimpleNamespace(
+            model=model, hash="model", params=0, unique_invocations={"call": invocation}
+        )
+        stats = {}
+        state = SimpleNamespace(save_stat=lambda key, value: stats.update({key: value}))
+        with patch.object(discovery, "evaluate_script", return_value={"model": info}):
+            discovery.Discover().run(state, input="example.py")
+
+        # Exercise the real compiled wrapper with the portable eager backend.
+        # Code generation is independent of discovery's argument contract.
+        compile_model = torch.compile
+        with patch.object(
+            torch,
+            "compile",
+            side_effect=lambda module: compile_model(module, backend="eager"),
+        ):
+            runner = TorchRT(
+                cache_dir=str(tmp_path),
+                build_name="discovered-inputs",
+                stats=state,
+                device_type="cpu",
+                runtime="torch-compiled" if compiled else "torch-eager",
+                iterations=2,
+                model=state.results,
+                inputs=state.inputs,
+            )
+        outputs = []
+        handle = runner.model.register_forward_hook(
+            lambda module, args, output: outputs.append(output)
+        )
+        try:
+            assert len(runner._run_model(iterations=2, time_limit=60)) == 2
+        finally:
+            handle.remove()
+        assert len(outputs) == 2
+        for output in outputs:
+            torch.testing.assert_close(output, expected)
+
     def test_windows_cpu_specs(self):
         processor = SimpleNamespace(
             Architecture=0,
