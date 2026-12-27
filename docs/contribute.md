@@ -139,13 +139,20 @@ branch is required. Each candidate and final release has a distinct package vers
 and immutable matching tag.
 
 1. Configure the GitHub environments `pypi` and `testpypi` with required approvals
-   and tag restrictions allowing `v*`. Configure [trusted publishing](https://docs.pypi.org/trusted-publishers/adding-a-publisher/)
+   from `SIG-modelstutorials-approvers` or `SIG-archinfra-approvers`, prevent
+   self-review, and disable administrator bypass. Allow deployments only from
+   tags matching `v*` (not branches). Use separate active tag rulesets for
+   `refs/tags/v*`: restrict creation to those teams with existing repository
+   write access, and prohibit updates and deletion with no bypass actors.
+   A human release maintainer creates each tag, and a different human maintainer
+   approves the publishing job. Configure [trusted publishing](https://docs.pypi.org/trusted-publishers/adding-a-publisher/)
    for owner `onnx`, repository `turnkeyml`, workflow `release.yml`, and the matching
    environment. Update any existing `RC*` tag restriction to allow `v*` candidates.
 2. Merge the changes for the release and a version update to `X.Y.Zrc1` in
    [version.py](https://github.com/onnx/turnkeyml/blob/main/src/turnkeyml/version.py)
    into `main`. Once CI passes, create `vX.Y.Zrc1` at that commit. The release
-   workflow checks the tag against the package version, tests the distribution,
+   workflow checks the tag against the package version and requires the tagged
+   commit to be an ancestor of freshly fetched `origin/main`, tests the distribution,
    and publishes the tested candidate to TestPyPI after any environment approval.
 3. Validate the candidate. Merge fixes to `main` and use `X.Y.Zrc2` and
    `vX.Y.Zrc2` for the next candidate. Changes merged between candidates will be
