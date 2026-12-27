@@ -4,7 +4,7 @@ The following describes how to install TurnkeyML.
 
 ## Operating System Requirements
 
-TurnkeyML requires Python 3.11. It is tested on the GitHub Actions
+TurnkeyML supports Python 3.11 and 3.12. It is tested on the GitHub Actions
 `ubuntu-latest` and `windows-latest` runners and is expected to work on other
 recent Linux distributions.
 
@@ -12,7 +12,7 @@ recent Linux distributions.
 
 ### Step 1: Miniconda environment setup
 
-We recommend installing TurnkeyML in a [Miniconda](https://docs.conda.io/en/latest/miniconda.html) environment. Any other Python 3.11 virtual environment, such as one created with `python -m venv`, works as well.
+We recommend installing TurnkeyML in a [Miniconda](https://docs.conda.io/en/latest/miniconda.html) environment. Any other Python 3.11 or 3.12 virtual environment, such as one created with `python -m venv`, works as well.
 
 If you are installing TurnkeyML on **Linux**, simply run the command below:
 ```
@@ -47,6 +47,24 @@ python -m pip install -e turnkeyml
 You are now done installing TurnkeyML! 
 
 If you are planning to use the `turnkey` tools with the TurnkeyML models or Slurm please see the corresponding sections below.
+
+## Dependency compatibility
+
+TurnkeyML and the devices plugin support NumPy 1.26.4 and NumPy 2.x. The
+minimum versions of PyTorch, ONNX, ONNX Runtime, pandas, and Matplotlib are
+tested together in CI with both NumPy versions; their constraints are in
+[`test/constraints/numerical-min.txt`](../test/constraints/numerical-min.txt).
+The regular Windows and Linux jobs use the newest compatible dependencies
+on Python 3.11 and 3.12. Optional model libraries in those jobs retain their
+separate test constraints.
+
+The devices plugin currently requires PyTorch below 2.16 because its pinned
+`timm==0.9.10` dependency uses `torch.jit.script`. This restriction does not
+apply to the core TurnkeyML package.
+
+Hugging Face Hub is not a direct dependency of TurnkeyML. Model libraries
+such as Transformers and timm install the Hub versions they require. TurnkeyML
+does not impose the former `huggingface-hub==0.30.2` pin.
 
 ## TurnkeyML Models Requirements
 

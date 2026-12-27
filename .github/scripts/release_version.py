@@ -3,6 +3,7 @@
 import os
 import re
 import runpy
+import subprocess
 from pathlib import Path
 
 VERSION = re.compile(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:rc[1-9]\d*)?")
@@ -18,9 +19,32 @@ def release_type(ref, version):
     return "candidate" if "rc" in version else "final"
 
 
+def validate_release_commit():
+    """Require the checked-out release commit to be on freshly fetched main."""
+    subprocess.run(
+        [
+            "git",
+            "fetch",
+            "--no-tags",
+            "origin",
+            "+refs/heads/main:refs/remotes/origin/main",
+        ],
+        check=True,
+    )
+    result = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", "HEAD", "refs/remotes/origin/main"],
+        check=False,
+    )
+    if result.returncode == 1:
+        raise ValueError("Release tag must point to a commit on origin/main")
+    result.check_returncode()
+
+
 def main():
     version = runpy.run_path("src/turnkeyml/version.py")["__version__"]
     result = release_type(os.environ.get("GITHUB_REF", ""), version)
+    if result != "none":
+        validate_release_commit()
     print(f"Release type: {result}")
     if output := os.environ.get("GITHUB_OUTPUT"):
         with Path(output).open("a", encoding="utf-8") as stream:

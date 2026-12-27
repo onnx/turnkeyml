@@ -2,14 +2,14 @@
 
 [![Turnkey tests](https://github.com/onnx/turnkeyml/actions/workflows/test_turnkey.yml/badge.svg)](https://github.com/onnx/turnkeyml/tree/main/test "Check out our tests")
 [![OS - Windows | Linux](https://img.shields.io/badge/OS-windows%20%7C%20linux-blue)](https://github.com/onnx/turnkeyml/blob/main/docs/install.md "Check out our instructions")
-[![Python 3.11](https://img.shields.io/badge/Python-3.11-blue?logo=python&logoColor=white)](https://github.com/onnx/turnkeyml/blob/main/docs/install.md)
+[![Python 3.11–3.12](https://img.shields.io/badge/Python-3.11%E2%80%933.12-blue?logo=python&logoColor=white)](https://github.com/onnx/turnkeyml/blob/main/docs/install.md)
 
 TurnkeyML provides a no-code CLI for ONNX workflows. Use `turnkey` to discover
 PyTorch models, export them to ONNX, and run tools in configurable sequences.
 
 ## Installation
 
-TurnkeyML requires **Python 3.11** and is tested on Windows and Linux. Install
+TurnkeyML supports **Python 3.11 and 3.12** and is tested on Windows and Linux. Install
 it from PyPI:
 
 ```bash

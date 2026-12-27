@@ -1,6 +1,6 @@
 # labels: name::bertjapanese_large author::transformers task::Generative_AI license::apache-2.0
 from turnkeyml.parser import parse
-from transformers import AutoModel, AutoConfig
+from transformers import AutoModel
 import torch
 
 torch.manual_seed(0)

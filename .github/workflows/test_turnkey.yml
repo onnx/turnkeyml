@@ -1,4 +1,4 @@
-# This workflow will install Python dependencies, run tests and lint with a single version of Python
+# Test supported Python versions and minimum numerical dependencies.
 # For more information see: https://docs.github.com/en/actions/automating-builds-and-tests/building-and-testing-python
 
 name: Lint and Test TurnkeyML
@@ -18,7 +18,7 @@ jobs:
       TURNKEY_TRACEBACK: True
     strategy:
       matrix:
-        python-version: ["3.11"]
+        python-version: ["3.11", "3.12"]
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
@@ -76,3 +76,36 @@ jobs:
           rm -rf ~/.cache/turnkey
           python -m pip install -e examples/turnkey/cli/plugins/example_tool
           turnkey -i examples/turnkey/cli/scripts/hello_world.py discover export-pytorch example-plugin-tool benchmark
+
+  minimum-numerical-dependencies:
+    env:
+      TURNKEY_TRACEBACK: True
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        numpy-version: ["1.26.4", "2.0.2"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install minimum numerical dependencies
+        env:
+          NUMPY_VERSION: ${{ matrix.numpy-version }}
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -c test/constraints/numerical-min.txt --index-url https://download.pytorch.org/whl/cpu torch torchvision
+          python -m pip install -c test/constraints/numerical-min.txt -e . -e plugins/devices -e examples/turnkey/cli/plugins/example_tool "numpy==$NUMPY_VERSION" "transformers<4.46.3" "tokenizers<0.20.4" pytest
+          python -m pip check
+      - name: Test discovery, export, reports, and device helpers
+        shell: bash
+        run: |
+          python -m pytest -q test plugins/devices/test/test_devices_unit.py
+          turnkey -i models/selftest/linear.py discover verify-exporter export-pytorch example-plugin-tool optimize-ort

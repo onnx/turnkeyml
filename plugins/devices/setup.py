@@ -31,13 +31,15 @@ setup(
         "turnkeyml_plugin_devices.tensorrt",
         "turnkeyml_plugin_devices.torchrt",
     ],
-    python_requires=">=3.8, <3.12",
+    python_requires=">=3.11, <3.13",
     install_requires=[
         "turnkeyml>=4.0.0",
         "importlib_metadata",
         "onnx_tool",
-        "numpy<2",
+        "numpy>=1.26.4",
         "gitpython",
+        # timm 0.9.10 uses torch.jit.script, removed in PyTorch 2.16.
+        "torch<2.16",
         "timm==0.9.10",
     ],
     include_package_data=True,
